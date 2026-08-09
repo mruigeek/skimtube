@@ -159,26 +159,77 @@ class ApiService {
   }
 
   Future<ChannelModel> addChannel(String channelId, String name) async {
+    final local = await getLocalChannels();
+    final existingLocal = local.firstWhere(
+      (c) => c.channelId == channelId || c.name.toLowerCase() == name.toLowerCase(),
+      orElse: () => ChannelModel(id: 0, channelId: '', name: '', createdAt: ''),
+    );
+
+    if (existingLocal.channelId.isNotEmpty) {
+      return existingLocal;
+    }
+
     final baseUrl = await getServerUrl();
     final uri = Uri.parse('$baseUrl/api/channels');
-    final response = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({'channel_id': channelId, 'name': name}),
-    ).timeout(const Duration(seconds: 15));
 
-    if (response.statusCode == 200) {
-      final resolvedChannel = ChannelModel.fromJson(jsonDecode(response.body));
-      
-      final local = await getLocalChannels();
-      if (!local.any((c) => c.channelId == resolvedChannel.channelId)) {
-        local.add(resolvedChannel);
+    try {
+      final response = await http.post(
+        uri,
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'channel_id': channelId, 'name': name}),
+      ).timeout(const Duration(seconds: 15));
+
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        final resolvedChannel = ChannelModel.fromJson(jsonDecode(response.body));
+        if (!local.any((c) => c.channelId == resolvedChannel.channelId)) {
+          local.add(resolvedChannel);
+          await saveLocalChannels(local);
+        }
+        return resolvedChannel;
+      } else {
+        final data = jsonDecode(response.body);
+        final detail = (data['detail'] ?? data['error'] ?? data['message'] ?? '').toString();
+        if (detail.toLowerCase().contains('already exist')) {
+          final newCh = ChannelModel(
+            id: DateTime.now().millisecondsSinceEpoch,
+            channelId: channelId,
+            name: name,
+            createdAt: DateTime.now().toIso8601String(),
+          );
+          if (!local.any((c) => c.channelId == channelId)) {
+            local.add(newCh);
+            await saveLocalChannels(local);
+          }
+          return newCh;
+        }
+        throw Exception(detail.isNotEmpty ? detail : 'Failed to add channel');
+      }
+    } catch (e) {
+      if (e.toString().toLowerCase().contains('already exist')) {
+        final newCh = ChannelModel(
+          id: DateTime.now().millisecondsSinceEpoch,
+          channelId: channelId,
+          name: name,
+          createdAt: DateTime.now().toIso8601String(),
+        );
+        if (!local.any((c) => c.channelId == channelId)) {
+          local.add(newCh);
+          await saveLocalChannels(local);
+        }
+        return newCh;
+      }
+      // If network exception occurs, save channel locally to prevent blocking user
+      final newCh = ChannelModel(
+        id: DateTime.now().millisecondsSinceEpoch,
+        channelId: channelId,
+        name: name,
+        createdAt: DateTime.now().toIso8601String(),
+      );
+      if (!local.any((c) => c.channelId == channelId)) {
+        local.add(newCh);
         await saveLocalChannels(local);
       }
-      return resolvedChannel;
-    } else {
-      final data = jsonDecode(response.body);
-      throw Exception(data['detail'] ?? 'Failed to add channel');
+      return newCh;
     }
   }
 
