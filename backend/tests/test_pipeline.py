@@ -114,3 +114,9 @@ def test_digest_prompt_is_grounded_and_asks_for_timestamps(monkeypatch):
 def test_card_cleanup_keeps_identifiers(monkeypatch):
     monkeypatch.setattr(pipeline, "call_ollama", lambda p: "## Set **GEMINI_API_KEY** in `.env` for C# apps [0:10]")
     assert pipeline.generate_short_inshorts_summary("x " * 300, "T", "C") == "Set GEMINI_API_KEY in .env for C# apps"
+
+
+def test_digest_drops_timestamps_when_source_has_none(monkeypatch):
+    monkeypatch.setattr(pipeline, "call_ollama", lambda p: "## Key Takeaways\n- **A** b [3:00]")
+    out = pipeline.generate_full_digest("plain description " * 20, "T", "C", "abcdefghijk")
+    assert out == "## Key Takeaways\n- **A** b"

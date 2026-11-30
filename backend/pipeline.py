@@ -301,8 +301,9 @@ def generate_full_digest(transcript: str, video_title: str, channel_name: str, v
     else:
         guidance = "Analysis/opinion: give the actual argument chain, the evidence offered, and the practical advice."
 
-    has_timestamps = bool(_TIMESTAMP.search(transcript))
     source_text = condense_for_llm(transcript, video_title)
+    # Checked after condensing: translation can drop markers, and the model must only copy real ones.
+    has_timestamps = bool(_TIMESTAMP.search(source_text))
     n = len(source_text)
     count = "1-3" if n < 1000 else "3-5" if n < 6000 else "5-8" if n < 25000 else "6-10"
     timestamp_rule = (
@@ -334,7 +335,7 @@ Source text:
 {source_text}
 """
     result = call_ollama(prompt)
-    return link_timestamps(result.strip(), video_id) if result else None
+    return link_timestamps(result.strip(), video_id if has_timestamps else None) if result else None
 
 
 # ---------------------------------------------------------------------------
