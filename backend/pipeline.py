@@ -285,7 +285,7 @@ Source text:
 """
     result = call_ollama(prompt)
     if result:
-        clean_result = strip_timestamps(re.sub(r"#+\s*|\*+|`+", "", result)).strip()
+        clean_result = strip_timestamps(re.sub(r"(?m)^\s*#+\s*|\*+|`+", "", result)).strip()
         clean_result = " ".join(clean_result.split())
         return clean_result or None
     return None
