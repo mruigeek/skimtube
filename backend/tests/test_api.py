@@ -192,11 +192,27 @@ def test_busy_global_budget_rejects_before_registering(client, monkeypatch):
     db.close()
 
 
-def test_over_cap_add_does_not_evict(client, monkeypatch):
+def test_over_cap_add_does_not_evict_without_enough_idle(client, monkeypatch):
     monkeypatch.setattr(app_module, "MAX_TOTAL_CHANNELS", 1)
     monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: "Gamma")
     db = SessionLocal()
-    _age_channels(db, [], {CH_A: 30, CH_B: 30})
+    _age_channels(db, [CH_A], {CH_B: 30})
     assert client.post("/api/channels", json={"channel_id": "UC" + "G" * 22}).status_code == 503
     assert db.query(Channel).count() == 2
+    db.close()
+
+
+def test_over_cap_registry_heals_when_enough_idle_channels(client, monkeypatch):
+    monkeypatch.setattr(app_module, "MAX_TOTAL_CHANNELS", 1)
+    monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: "Gamma")
+    db = SessionLocal()
+    _age_channels(db, [], {CH_A: 30, CH_B: 40})
+    db.close()
+    monkeypatch.setattr(app_module, "MAX_TOTAL_CHANNELS", 2)
+    db = SessionLocal()
+    db.add(Channel(channel_id="UC" + "H" * 22, name="H", last_requested_at=utcnow()))
+    db.commit()
+    gamma = "UC" + "G" * 22
+    assert client.post("/api/channels", json={"channel_id": gamma}).status_code == 200
+    assert {c.channel_id for c in db.query(Channel).all()} == {"UC" + "H" * 22, gamma}
     db.close()

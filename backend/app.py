@@ -372,24 +372,24 @@ def add_channel(channel: ChannelCreate, request: Request, db: Session = Depends(
 
 
 def make_room(db: Session, keep: frozenset[str] = frozenset()) -> bool:
-    """Ensure one more channel fits, evicting the least recently requested idle channel if needed."""
-    count = db.query(Channel).count()
-    if count < MAX_TOTAL_CHANNELS:
+    """Ensure one more channel fits by evicting the least recently requested idle channels.
+
+    Nothing is deleted unless enough idle channels exist to free a slot, so an over-cap registry
+    (lowered cap or concurrent adds) heals itself without losing data on a rejected add."""
+    needed = db.query(Channel).count() - MAX_TOTAL_CHANNELS + 1
+    if needed <= 0:
         return True
-    if count > MAX_TOTAL_CHANNELS:
-        # Evicting a single channel would not free a slot (cap was lowered); don't delete anything.
-        return False
     cutoff = utcnow() - datetime.timedelta(days=pipeline.CHANNEL_IDLE_DAYS)
-    query = db.query(Channel).filter(
+    query = db.query(Channel.channel_id).filter(
         (Channel.last_requested_at == None) | (Channel.last_requested_at < cutoff)  # noqa: E711
     )
     if keep:
         query = query.filter(~Channel.channel_id.in_(keep))
-    victim = query.order_by(Channel.last_requested_at.asc()).first()
-    if not victim:
+    victims = [cid for (cid,) in query.order_by(Channel.last_requested_at.asc()).limit(needed).all()]
+    if len(victims) < needed:
         return False
-    db.query(Video).filter(Video.channel_id == victim.channel_id).delete(synchronize_session=False)
-    db.delete(victim)
+    db.query(Video).filter(Video.channel_id.in_(victims)).delete(synchronize_session=False)
+    db.query(Channel).filter(Channel.channel_id.in_(victims)).delete(synchronize_session=False)
     db.commit()
     return True
 
