@@ -277,8 +277,10 @@ def resolve_channel_id(input_str: str) -> Optional[str]:
     if is_valid_channel_id(target):
         return target
     api_key = os.getenv("YOUTUBE_API_KEY", "")
-    if api_key:
-        return _resolve_with_data_api(target, api_key)
+    path = unquote(urlparse(target).path).strip("/")
+    # The Data API has exact lookups for handles and usernames only; legacy /c/ URLs use the page.
+    if api_key and path.startswith(("@", "user/")):
+        return _resolve_with_data_api(path, api_key)
     try:
         html = _fetch_youtube_page(target)
     except requests.exceptions.RequestException:
@@ -292,16 +294,12 @@ def resolve_channel_id(input_str: str) -> Optional[str]:
     return None
 
 
-def _resolve_with_data_api(target: str, api_key: str) -> Optional[str]:
-    """Resolve @handle and /user/ URLs with the official YouTube Data API (1 quota unit)."""
-    path = unquote(urlparse(target).path).strip("/")
+def _resolve_with_data_api(path: str, api_key: str) -> Optional[str]:
+    """Resolve an @handle or user/<name> path with the official YouTube Data API (1 quota unit)."""
     if path.startswith("@"):
         params = {"part": "id", "forHandle": path}
-    elif path.startswith(("user/", "c/")):
-        # Legacy custom URLs (/c/) usually match the username; the API has no exact lookup for them.
-        params = {"part": "id", "forUsername": path.split("/", 1)[1]}
     else:
-        return None
+        params = {"part": "id", "forUsername": path.split("/", 1)[1]}
     try:
         resp = requests.get(
             "https://www.googleapis.com/youtube/v3/channels",
