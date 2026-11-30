@@ -178,7 +178,11 @@ class AppProvider with ChangeNotifier {
         _notify();
         try {
           final transcript = _captions.isSupported ? await _captions.fetchTranscript(video.videoId) : null;
-          if (transcript == null && !video.isPending) continue;
+          if (transcript == null && !video.isPending) {
+            // Auto-captions often appear hours after upload; try again on the next refresh.
+            _summaryAttempted.remove(video.videoId);
+            continue;
+          }
           final updated = await _apiService.summarizeVideo(video.videoId, transcript: transcript);
           if (updated != null) _replaceVideo(updated);
         } on ApiException catch (e) {
