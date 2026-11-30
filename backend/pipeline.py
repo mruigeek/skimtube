@@ -379,7 +379,8 @@ MAX_DESCRIPTION_CHARS = 5000
 def clean_transcript(text: str | None) -> str | None:
     """Normalize device-supplied caption text; too-short text is treated as missing."""
     cleaned = " ".join((text or "").split())[:MAX_TRANSCRIPT_CHARS]
-    return cleaned if len(cleaned) >= MIN_TRANSCRIPT_CHARS else None
+    spoken = strip_timestamps(cleaned)  # [m:ss] markers alone don't count as captions
+    return cleaned if len(spoken) >= MIN_TRANSCRIPT_CHARS else None
 
 
 def record_video(db: Session, ch: Channel, entry) -> bool:

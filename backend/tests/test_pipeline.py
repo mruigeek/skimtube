@@ -6,6 +6,7 @@ from backend import pipeline
 def test_clean_transcript_normalizes_and_bounds():
     assert pipeline.clean_transcript(None) is None
     assert pipeline.clean_transcript("too short") is None
+    assert pipeline.clean_transcript(" ".join(f"[{m}:00] hi" for m in range(60))) is None
     text = "word  \n " * 100
     assert pipeline.clean_transcript(text) == " ".join(["word"] * 100)
     assert len(pipeline.clean_transcript("x" * 300_000)) == pipeline.MAX_TRANSCRIPT_CHARS
