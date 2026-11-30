@@ -436,6 +436,9 @@ def record_video(db: Session, ch: Channel, entry) -> bool:
     title = (getattr(entry, 'title', '') or '').strip()
     if not is_valid_video_id(video_id) or not title:
         return False
+    # A creator may opt out while a sync is running.
+    if db.query(BlockedChannel.id).filter(BlockedChannel.channel_id == ch.channel_id).first():
+        return False
     published_dt = parse_entry_published(entry)
     if not published_dt:
         return False

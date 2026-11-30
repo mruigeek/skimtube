@@ -321,3 +321,19 @@ def test_handles_resolve_with_official_data_api_when_configured(client, monkeypa
 def test_health_exposes_contact_email(client, monkeypatch):
     monkeypatch.setenv("CONTACT_EMAIL", "takedown@example.com")
     assert client.get("/api/health").json()["contact_email"] == "takedown@example.com"
+
+
+def test_blocked_videos_are_hidden_from_detail_and_not_recorded(client):
+    db = SessionLocal()
+    db.add(BlockedChannel(channel_id=CH_A))
+    db.commit()
+    assert client.get("/api/videos/aaaaaaaaaaa").status_code == 404
+
+    class Entry:
+        yt_videoid = "nnnnnnnnnnn"
+        title = "Uploaded after opt-out"
+        published_parsed = datetime.datetime.now(datetime.timezone.utc).timetuple()
+
+    ch = db.query(Channel).filter(Channel.channel_id == CH_A).one()
+    assert pipeline.record_video(db, ch, Entry()) is False
+    db.close()

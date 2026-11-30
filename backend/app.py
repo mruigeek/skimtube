@@ -389,7 +389,7 @@ def get_video_detail(video_id: str, request: Request, db: Session = Depends(get_
     if not is_valid_video_id(video_id):
         raise HTTPException(status_code=404, detail="Video not found")
     video = db.query(Video).filter(Video.video_id == video_id).first()
-    if not video:
+    if not video or is_blocked(db, video.channel_id):
         raise HTTPException(status_code=404, detail="Video not found")
     return video
 
