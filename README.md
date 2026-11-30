@@ -33,8 +33,10 @@ With no `DATABASE_URL` the backend uses SQLite at `backend/summarizer.db`. With 
 | `OLLAMA_API_URL` / `OLLAMA_MODEL` | localhost / `gemma3:4b` | Local LLM fallback. |
 | `TRANSCRIPTAPI_KEY` | unset | Optional transcript fallback. |
 | `ALLOWED_ORIGINS` | `*` | Comma-separated CORS origins. |
+| `TRUST_PROXY` | `true` | Use the last `X-Forwarded-For` hop as client IP. Set `false` when not behind a proxy. |
+| `CLIENT_IP_HEADER` | unset | Proxy-set header to trust instead (e.g. `cf-connecting-ip`). |
 | `ENABLE_SCHEDULER` | `true` | In-process daily sync. Set `false` on hosts that sleep. |
-| `MAX_VIDEOS_PER_SYNC` | `40` | Caps LLM calls per sync. |
+| `MAX_VIDEOS_PER_SYNC` | `40` | Caps videos summarized per sync (each uses ~2 LLM calls, more for long transcripts). |
 | `CHANNEL_IDLE_DAYS` | `7` | Daily sync skips channels no device has requested for this long. |
 | `RATE_LIMIT_CHANNEL_ADDS` / `RATE_LIMIT_SYNCS` / `RATE_LIMIT_SYNCS_GLOBAL` | `20` / `6` / `30` per hour | Abuse and quota protection. |
 
