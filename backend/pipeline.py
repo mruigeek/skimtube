@@ -1,37 +1,59 @@
 from __future__ import annotations
-import os
-import json
+import calendar
 import datetime
-import time
-import requests
-import feedparser
-import subprocess
 import glob
+import logging
+import os
 import re
+import subprocess
 import sys
+import tempfile
+import threading
+import time
+
+import feedparser
+import requests
 from dotenv import load_dotenv
 from sqlalchemy.orm import Session
-try:
-    from backend.database import Video, Channel, SessionLocal
-except ModuleNotFoundError:
-    from database import Video, Channel, SessionLocal
 
-# Load environment variables
+try:
+    from backend.database import Video, Channel, SessionLocal, utcnow
+    from backend.security import is_valid_video_id
+except ModuleNotFoundError:
+    from database import Video, Channel, SessionLocal, utcnow
+    from security import is_valid_video_id
+
 load_dotenv()
 
-_parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if os.path.exists(os.path.join(_parent_dir, '.git')) or os.path.exists(os.path.join(_parent_dir, 'channels.json')):
-    SUMMARIES_DIR = os.path.join(_parent_dir, 'summaries')
-else:
-    SUMMARIES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'summaries')
-os.makedirs(SUMMARIES_DIR, exist_ok=True)
+logger = logging.getLogger("skimtube.pipeline")
+
 OLLAMA_API_URL = os.getenv('OLLAMA_API_URL', 'http://localhost:11434/api/generate')
 OLLAMA_MODEL = os.getenv('OLLAMA_MODEL', 'gemma3:4b')
+GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
 
 TRANSCRIPTAPI_BASE = 'https://transcriptapi.com/api/v2'
 TRANSCRIPTAPI_KEY = os.getenv('TRANSCRIPTAPI_KEY', '')
 
+FEED_WINDOW_HOURS = int(os.getenv('FEED_WINDOW_HOURS', '24'))
+# Channels nobody has opened for this many days are skipped to save free-tier LLM quota.
+CHANNEL_IDLE_DAYS = int(os.getenv('CHANNEL_IDLE_DAYS', '7'))
+MAX_VIDEOS_PER_SYNC = int(os.getenv('MAX_VIDEOS_PER_SYNC', '40'))
+
+_sync_lock = threading.Lock()
 IS_SYNCING = False
+
+
+def is_syncing() -> bool:
+    return _sync_lock.locked()
+
+
+def llm_provider() -> str:
+    return 'gemini' if os.getenv('GEMINI_API_KEY') else 'ollama'
+
+
+def ollama_base_url() -> str:
+    return OLLAMA_API_URL.replace('/api/generate', '')
+
 
 # ---------------------------------------------------------------------------
 # Transcript Fetching & Cleaning
@@ -147,47 +169,36 @@ def get_transcript_from_youtube_api(video_id: str) -> str | None:
             pass
             
     except Exception as e:
-        print(f"  [-] youtube_transcript_api exception for {video_id}: {e}")
+        logger.info("youtube_transcript_api failed for %s: %s", video_id, e)
     return None
 
 
 def get_transcript_from_ytdlp_subtitles(video_id: str) -> str | None:
-    _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if os.path.exists(os.path.join(_parent_dir, '.git')) or os.path.exists(os.path.join(_parent_dir, 'channels.json')):
-        downloads_dir = os.path.join(_parent_dir, "downloads")
-    else:
-        downloads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
-    os.makedirs(downloads_dir, exist_ok=True)
-    video_url = f"https://www.youtube.com/watch?v={video_id}"
-
-    command = [
-        sys.executable, "-m", "yt_dlp",
-        "--write-auto-subs", "--write-subs",
-        "--sub-langs", "all,-live_chat",
-        "--skip-download", "--sub-format", "vtt",
-        "-o", f"{downloads_dir}/%(id)s.%(ext)s",
-        video_url,
-    ]
-
-    try:
-        subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    except subprocess.CalledProcessError:
-        pass
-
-    vtt_files = glob.glob(f"{downloads_dir}/{video_id}*.vtt")
-    if not vtt_files:
+    if not is_valid_video_id(video_id):
         return None
-
-    with open(vtt_files[0], 'r', encoding='utf-8') as f:
-        vtt_content = f.read()
-
-    for vf in vtt_files:
+    video_url = f"https://www.youtube.com/watch?v={video_id}"
+    with tempfile.TemporaryDirectory(prefix="skimtube-subs-") as downloads_dir:
+        command = [
+            sys.executable, "-m", "yt_dlp",
+            "--write-auto-subs", "--write-subs",
+            "--sub-langs", "en.*,en,all,-live_chat",
+            "--skip-download", "--sub-format", "vtt",
+            "-o", os.path.join(downloads_dir, "%(id)s.%(ext)s"),
+            "--", video_url,
+        ]
         try:
-            os.remove(vf)
-        except Exception:
+            subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=120)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             pass
 
-    return clean_vtt_text(vtt_content)
+        vtt_files = sorted(glob.glob(os.path.join(downloads_dir, f"{video_id}*.vtt")))
+        if not vtt_files:
+            return None
+        english = [f for f in vtt_files if ".en" in os.path.basename(f)]
+        with open((english or vtt_files)[0], 'r', encoding='utf-8') as f:
+            vtt_content = f.read()
+
+    return clean_vtt_text(vtt_content) or None
 
 
 def get_transcript_local_fallback(video_id: str) -> str | None:
@@ -301,33 +312,34 @@ def call_gemini(prompt: str) -> str | None:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         return None
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt}
-                ]
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 2048
-        }
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048},
     }
-    try:
-        resp = requests.post(url, json=payload, timeout=60)
-        resp.raise_for_status()
-        data = resp.json()
-        text = data['candidates'][0]['content']['parts'][0]['text']
-        return text.strip()
-    except Exception as e:
-        print(f"  [-] Gemini API request failed: {e}")
-        return None
+    # Key goes in a header (never the URL) so it cannot leak into logs or exception messages.
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    for attempt in range(3):
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=90)
+            if resp.status_code in (429, 500, 503) and attempt < 2:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            if resp.status_code != 200:
+                logger.warning("Gemini request failed with HTTP %s", resp.status_code)
+                return None
+            data = resp.json()
+            return data['candidates'][0]['content']['parts'][0]['text'].strip()
+        except requests.exceptions.RequestException as e:
+            logger.warning("Gemini request error: %s", type(e).__name__)
+        except (KeyError, IndexError, ValueError):
+            logger.warning("Gemini returned an unexpected response shape")
+            return None
+    return None
 
 
 def call_ollama(prompt: str) -> str | None:
-    # If Gemini API key is configured, route to Gemini instead for production
+    """Route a prompt to the configured LLM (Gemini when GEMINI_API_KEY is set, else Ollama)."""
     if os.getenv("GEMINI_API_KEY"):
         return call_gemini(prompt)
 
@@ -340,9 +352,9 @@ def call_ollama(prompt: str) -> str | None:
     try:
         resp = requests.post(OLLAMA_API_URL, json=payload, timeout=300)
         resp.raise_for_status()
-        return resp.json().get('response', '').strip()
+        return resp.json().get('response', '').strip() or None
     except Exception as e:
-        print(f"  [-] Ollama request failed: {e}")
+        logger.warning("Ollama request failed: %s", e)
         return None
 
 
@@ -357,7 +369,7 @@ def ensure_english_transcript(transcript: str, video_title: str) -> str:
     if not is_non_english(transcript):
         return transcript
 
-    print(f"  [*] Non-English transcript detected for '{video_title}'. Translating to English first...")
+    logger.info("Non-English transcript detected for '%s'; translating first", video_title)
     prompt = f"Translate and summarize the following non-English transcript into clear, dense, and factual English. State facts directly:\n\n{transcript}"
     translated = call_ollama(prompt)
     if translated:
@@ -365,7 +377,7 @@ def ensure_english_transcript(transcript: str, video_title: str) -> str:
     return transcript
 
 
-def generate_short_inshorts_summary(transcript: str, video_title: str, channel_name: str) -> str:
+def generate_short_inshorts_summary(transcript: str, video_title: str, channel_name: str) -> str | None:
     """Generate a crisp paragraph for mobile card UI, adapting length for short source text."""
     transcript = ensure_english_transcript(transcript, video_title)
     t_len = len(transcript)
@@ -400,9 +412,8 @@ Source Text:
     if result:
         clean_result = re.sub(r'#+\s*', '', result).strip()
         clean_result = " ".join(clean_result.splitlines())
-        return clean_result
-    
-    return f"[Ollama Offline] Could not generate summary. Please check if your local Ollama instance is running (http://localhost:11434) and has the model pulled."
+        return clean_result or None
+    return None
 
 
 def generate_full_digest(transcript: str, video_title: str, channel_name: str) -> str | None:
@@ -546,165 +557,145 @@ Raw Segment Takeaways:
 # Channel Processing & Cleanup
 # ---------------------------------------------------------------------------
 
-def cleanup_old_summaries(db: Session, max_hours: int = 24):
-    """Purge video records and summary markdown files older than max_hours."""
+def cleanup_old_summaries(db: Session, max_hours: int = FEED_WINDOW_HOURS):
+    """Purge video records older than max_hours (bookmarks live on-device, so nothing is lost)."""
     try:
-        now = datetime.datetime.now(datetime.timezone.utc)
-        cutoff = now - datetime.timedelta(hours=max_hours)
-        
-        old_videos = db.query(Video).filter(
-            Video.published_at < cutoff.replace(tzinfo=None),
-            Video.is_bookmarked == False
-        ).all()
-        purged_count = 0
-        for v in old_videos:
-            if v.summary_file and os.path.exists(v.summary_file):
-                try:
-                    os.remove(v.summary_file)
-                except Exception:
-                    pass
-            db.delete(v)
-            purged_count += 1
+        cutoff = utcnow() - datetime.timedelta(hours=max_hours)
+        purged = db.query(Video).filter(Video.published_at < cutoff).delete(synchronize_session=False)
         db.commit()
-        if purged_count > 0:
-            print(f"[*] Cleanup: Purged {purged_count} videos older than {max_hours}h.")
+        if purged:
+            logger.info("Cleanup: purged %d videos older than %dh", purged, max_hours)
     except Exception as e:
-        print(f"[-] Cleanup error: {e}")
+        db.rollback()
+        logger.error("Cleanup error: %s", e)
 
 
-def process_all_channels(db: Session = None):
-    """Fetch RSS feeds for all channels in DB and process new videos published in last 24h."""
+def parse_entry_published(entry) -> datetime.datetime | None:
+    """feedparser returns UTC struct_time values; convert without applying the local timezone."""
+    parsed = getattr(entry, 'published_parsed', None) or getattr(entry, 'updated_parsed', None)
+    if not parsed:
+        return None
+    return datetime.datetime.fromtimestamp(calendar.timegm(parsed), datetime.timezone.utc)
+
+
+def llm_available() -> bool:
+    if os.getenv("GEMINI_API_KEY"):
+        return True
+    try:
+        return requests.get(f"{ollama_base_url()}/api/tags", timeout=3).status_code == 200
+    except requests.exceptions.RequestException:
+        return False
+
+
+def process_video(db: Session, ch: Channel, entry) -> bool:
+    video_id = getattr(entry, 'yt_videoid', '')
+    title = (getattr(entry, 'title', '') or '').strip()
+    if not is_valid_video_id(video_id) or not title:
+        return False
+
+    published_dt = parse_entry_published(entry)
+    if not published_dt:
+        return False
+
+    logger.info("Processing new video: %s (%s)", title, video_id)
+    transcript_api = get_transcript_from_transcriptapi(video_id)
+    transcript_local = None if transcript_api else get_transcript_local_fallback(video_id)
+    main_transcript = transcript_api or transcript_local
+    label = "TranscriptAPI" if transcript_api else ("Captions" if transcript_local else "Description")
+
+    if not main_transcript:
+        main_transcript = getattr(entry, 'summary', '') or ''
+    if not main_transcript.strip():
+        logger.info("Skipping %s: no transcript or description", video_id)
+        return False
+
+    short_summary = generate_short_inshorts_summary(main_transcript, title, ch.name)
+    if not short_summary:
+        # Leave the video unprocessed so the next sync retries it instead of storing an error string.
+        logger.warning("Skipping %s: LLM did not return a summary", video_id)
+        return False
+    full_digest = generate_full_digest(main_transcript, title, ch.name)
+
+    db.add(Video(
+        video_id=video_id,
+        channel_id=ch.channel_id,
+        channel_name=ch.name,
+        title=title[:500],
+        published_at=published_dt.replace(tzinfo=None),
+        thumbnail_url=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+        short_summary=short_summary,
+        summary_api=full_digest,
+        summary_local=full_digest,
+        label_api=label,
+        label_local=label,
+        content_type=detect_content_type(ch.name, title),
+        processed_at=utcnow(),
+    ))
+    db.commit()
+    return True
+
+
+def process_all_channels(db: Session | None = None, channel_ids: list[str] | None = None) -> dict:
+    """Sync recent videos for the given channels (or every recently-requested channel)."""
     global IS_SYNCING
+    if not _sync_lock.acquire(blocking=False):
+        return {"processed": 0, "status": "already_syncing"}
     IS_SYNCING = True
-    close_db_on_exit = False
-    if db is None:
-        db = SessionLocal()
-        close_db_on_exit = True
+    close_db_on_exit = db is None
+    db = db or SessionLocal()
 
     try:
-        # Check if LLM is accessible (Ollama or Gemini)
-        if not os.getenv("GEMINI_API_KEY"):
-            try:
-                base_ollama_url = OLLAMA_API_URL.replace('/api/generate', '')
-                r = requests.get(f"{base_ollama_url}/api/tags", timeout=3)
-                if r.status_code != 200:
-                    print("[-] Pipeline error: Ollama is running but returned an invalid status code. Make sure model is pulled.")
-                    return {"processed": 0, "status": "ollama_offline", "message": "Ollama returned invalid status code."}
-            except Exception as e:
-                print(f"[-] Pipeline error: Ollama server is offline or not running at {OLLAMA_API_URL}. Start Ollama locally. Details: {e}")
-                return {"processed": 0, "status": "ollama_offline", "message": "Ollama server is offline."}
+        if not llm_available():
+            logger.error("No LLM available: set GEMINI_API_KEY or run Ollama at %s", ollama_base_url())
+            return {"processed": 0, "status": "llm_offline"}
 
-        # Purge files & DB entries older than 24h to keep feed strictly last 24h
-        cleanup_old_summaries(db, max_hours=24)
+        cleanup_old_summaries(db)
 
-        channels = db.query(Channel).all()
+        query = db.query(Channel)
+        if channel_ids:
+            query = query.filter(Channel.channel_id.in_(channel_ids))
+        else:
+            idle_cutoff = utcnow() - datetime.timedelta(days=CHANNEL_IDLE_DAYS)
+            query = query.filter((Channel.last_requested_at == None) | (Channel.last_requested_at >= idle_cutoff))  # noqa: E711
+        channels = query.all()
         if not channels:
-            print("[*] Pipeline: No channels configured in database.")
-            return {"processed": 0, "status": "no channels"}
+            return {"processed": 0, "status": "no_channels"}
 
-        now = datetime.datetime.now(datetime.timezone.utc)
-        cutoff = now - datetime.timedelta(hours=24) # Strictly last 24h filter
-        processed_count = 0
-
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=FEED_WINDOW_HOURS)
+        processed = 0
         for ch in channels:
-            print(f"[*] Pipeline checking: {ch.name} ({ch.channel_id})")
-            feed_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={ch.channel_id}"
-            feed = feedparser.parse(feed_url)
-
-            if not hasattr(feed, 'entries') or not feed.entries:
-                continue
-
-            for entry in feed.entries:
+            if processed >= MAX_VIDEOS_PER_SYNC:
+                break
+            feed = feedparser.parse(f"https://www.youtube.com/feeds/videos.xml?channel_id={ch.channel_id}")
+            for entry in getattr(feed, 'entries', []) or []:
+                if processed >= MAX_VIDEOS_PER_SYNC:
+                    break
                 video_id = getattr(entry, 'yt_videoid', '')
-                if not video_id:
+                published_dt = parse_entry_published(entry)
+                if not published_dt or published_dt < cutoff:
                     continue
-
-                # Check if already processed
-                existing = db.query(Video).filter(Video.video_id == video_id).first()
-                if existing:
+                if db.query(Video.id).filter(Video.video_id == video_id).first():
                     continue
+                try:
+                    if process_video(db, ch, entry):
+                        processed += 1
+                except Exception as e:
+                    db.rollback()
+                    logger.exception("Failed to process %s: %s", video_id, e)
 
-                title = entry.title
-                published_parsed = getattr(entry, 'published_parsed', None) or getattr(entry, 'updated_parsed', None)
-                if published_parsed:
-                    published_dt = datetime.datetime.fromtimestamp(
-                        time.mktime(published_parsed), datetime.timezone.utc
-                    )
-                else:
-                    print(f"[-] Skipping {title}: Could not parse publication date.")
-                    continue
-
-                # STRICT 24-HOUR FILTER
-                if published_dt < cutoff:
-                    continue
-
-                print(f"[+] Processing new 24h video: {title} ({video_id})")
-
-                # Transcripts
-                transcript_api = get_transcript_from_transcriptapi(video_id)
-                transcript_local = get_transcript_local_fallback(video_id)
-
-                main_transcript = transcript_api or transcript_local
-                label_api_val = "TranscriptAPI" if transcript_api else ("Local Fallback" if transcript_local else "Description Fallback")
-                label_local_val = "Local Fallback" if transcript_local else "Unavailable"
-
-                if not main_transcript:
-                    # Fallback to RSS feed summary (description) if transcripts are blocked/missing
-                    main_transcript = getattr(entry, 'summary', '')
-                    label_local_val = "Description Fallback"
-                    print(f"  [*] No transcript found for {video_id}. Falling back to video description.")
-
-                if not main_transcript or not main_transcript.strip():
-                    print(f"[-] Skipping {video_id}: No transcript or description available.")
-                    continue
-
-                content_type = detect_content_type(ch.name, title)
-
-                # Generate InShorts short summary (~100 words)
-                short_summary = generate_short_inshorts_summary(main_transcript, title, ch.name)
-
-                # Generate single unified Full digest
-                full_digest = generate_full_digest(main_transcript, title, ch.name)
-
-                # Save markdown file
-                safe_channel = re.sub(r'[^\w\-]', '_', ch.name)
-                filepath = os.path.join(SUMMARIES_DIR, f"{safe_channel}_{video_id}.md")
-                thumbnail_url = f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg"
-
-                published_str = published_dt.strftime('%d %b %Y %H:%M:%S')
-
-                # Write clean markdown output with top video metadata
-                with open(filepath, 'w', encoding='utf-8') as f:
-                    f.write(f"# {title}\n\n")
-                    f.write(f"**Channel:** {ch.name} | **Video ID:** {video_id}\n")
-                    f.write(f"**Published At:** {published_str}\n")
-                    f.write(f"**Thumbnail:** {thumbnail_url}\n\n")
-                    f.write(f"## InShorts Short Summary\n{short_summary}\n\n---\n\n")
-                    f.write(f"## Detailed Summary Digest\n{full_digest or '*Not available*'}\n")
-
-                # Insert video record into DB
-                video_record = Video(
-                    video_id=video_id,
-                    channel_id=ch.channel_id,
-                    channel_name=ch.name,
-                    title=title,
-                    published_at=published_dt.replace(tzinfo=None),
-                    thumbnail_url=thumbnail_url,
-                    short_summary=short_summary,
-                    summary_file=filepath,
-                    summary_api=full_digest,
-                    summary_local=full_digest,
-                    label_api=label_api_val,
-                    label_local=label_local_val,
-                    content_type=content_type,
-                    processed_at=datetime.datetime.utcnow()
-                )
-                db.add(video_record)
-                db.commit()
-                processed_count += 1
-
-        return {"processed": processed_count, "status": "success"}
+        return {"processed": processed, "status": "success"}
     finally:
         IS_SYNCING = False
+        _sync_lock.release()
         if close_db_on_exit:
             db.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        from backend.database import init_db
+    except ModuleNotFoundError:
+        from database import init_db
+    init_db()
+    print(process_all_channels())

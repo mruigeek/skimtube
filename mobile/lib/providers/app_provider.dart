@@ -1,141 +1,145 @@
-import 'package:flutter/material.dart';
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
 import 'package:flutter_tts/flutter_tts.dart';
-import '../models/video.dart';
+
 import '../models/channel.dart';
+import '../models/video.dart';
 import '../services/api_service.dart';
 
-import '../services/notification_service.dart';
-
 class AppProvider with ChangeNotifier {
-  final ApiService _apiService = ApiService();
-  final FlutterTts _flutterTts = FlutterTts();
-  final NotificationService _notificationService = NotificationService();
+  AppProvider({ApiService? apiService, FlutterTts? tts, bool autoLoad = true})
+      : _apiService = apiService ?? ApiService(),
+        _ttsOverride = tts {
+    if (autoLoad) {
+      _initTts();
+      init();
+    }
+  }
+
+  final ApiService _apiService;
+  final FlutterTts? _ttsOverride;
+  FlutterTts? _ttsInstance;
+  FlutterTts get _tts => _ttsInstance ??= _ttsOverride ?? FlutterTts();
+
+  static const Duration syncPollInterval = Duration(seconds: 5);
+  static const int maxSyncPolls = 48; // ~4 minutes
 
   List<VideoModel> _videos = [];
+  List<VideoModel> _bookmarks = [];
   List<ChannelModel> _channels = [];
   bool _isLoading = false;
+  bool _hasLoadedOnce = false;
   bool _isSyncing = false;
   bool _isOnline = true;
+  String? _errorMessage;
   String _serverUrl = '';
 
   String _selectedCategory = 'All';
-  String? _selectedChannelId;
   bool _showBookmarkedOnly = false;
   String _searchQuery = '';
 
-  // TTS State
   bool _isPlayingTts = false;
   String? _currentlySpeakingVideoId;
+  bool _disposed = false;
 
-  // Scheduler settings state
-  bool _scheduleEnabled = true;
-  int _scheduleHour = 8;
-  int _scheduleMinute = 0;
-
-  List<VideoModel> get videos {
-    if (_showBookmarkedOnly) {
-      return _videos.where((v) => v.isBookmarked).toList();
-    }
-    return _videos;
-  }
-  List<ChannelModel> get channels => _channels;
+  List<VideoModel> get videos => _showBookmarkedOnly ? _bookmarks : _videos;
+  List<VideoModel> get bookmarks => List.unmodifiable(_bookmarks);
+  List<ChannelModel> get channels => List.unmodifiable(_channels);
   bool get isLoading => _isLoading;
+  bool get hasLoadedOnce => _hasLoadedOnce;
   bool get isSyncing => _isSyncing;
   bool get isOnline => _isOnline;
+  String? get errorMessage => _errorMessage;
   String get serverUrl => _serverUrl;
-
   String get selectedCategory => _selectedCategory;
-  String? get selectedChannelId => _selectedChannelId;
   bool get showBookmarkedOnly => _showBookmarkedOnly;
   String get searchQuery => _searchQuery;
-
   bool get isPlayingTts => _isPlayingTts;
   String? get currentlySpeakingVideoId => _currentlySpeakingVideoId;
 
-  bool get scheduleEnabled => _scheduleEnabled;
-  int get scheduleHour => _scheduleHour;
-  int get scheduleMinute => _scheduleMinute;
+  Future<void> init() async {
+    _serverUrl = await _apiService.getServerUrl();
+    _channels = await _apiService.getLocalChannels();
+    _bookmarks = await _apiService.getBookmarks();
+    _notify();
+    await refreshFeed();
+  }
 
-  AppProvider() {
-    _initTts();
-    _notificationService.init();
-    loadServerUrl();
-    refreshFeed();
-    fetchChannels();
-    fetchSchedule();
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _ttsInstance?.stop();
+    super.dispose();
   }
 
   void _initTts() {
-    _flutterTts.setStartHandler(() {
+    _tts.setStartHandler(() {
       _isPlayingTts = true;
-      notifyListeners();
+      _notify();
     });
-    _flutterTts.setCompletionHandler(() {
-      _isPlayingTts = false;
-      _currentlySpeakingVideoId = null;
-      notifyListeners();
-    });
-    _flutterTts.setErrorHandler((msg) {
-      _isPlayingTts = false;
-      _currentlySpeakingVideoId = null;
-      notifyListeners();
-    });
+    _tts.setCompletionHandler(_resetTts);
+    _tts.setCancelHandler(_resetTts);
+    _tts.setErrorHandler((_) => _resetTts());
   }
 
-  Future<void> loadServerUrl() async {
-    _serverUrl = await _apiService.getServerUrl();
-    notifyListeners();
+  void _resetTts() {
+    _isPlayingTts = false;
+    _currentlySpeakingVideoId = null;
+    _notify();
   }
 
   Future<void> setServerUrl(String url) async {
     await _apiService.setServerUrl(url);
     _serverUrl = await _apiService.getServerUrl();
-    notifyListeners();
-    refreshFeed();
-    fetchChannels();
+    _notify();
+    await refreshFeed();
   }
 
-  Future<void> refreshFeed() async {
-    _isLoading = true;
-    notifyListeners();
+  List<String> get _channelIds => _channels.map((c) => c.channelId).toList();
 
+  Future<void> refreshFeed() async {
+    if (_channels.isEmpty) {
+      _videos = [];
+      _errorMessage = null;
+      _hasLoadedOnce = true;
+      _notify();
+      return;
+    }
+    _isLoading = true;
+    _notify();
     try {
-      _channels = await _apiService.getChannels();
-      _isOnline = await _apiService.checkHealth();
-      
-      final newVideos = await _apiService.getVideos(
-        channelId: _selectedChannelId,
+      final fresh = await _apiService.getVideos(
+        channelIds: _channelIds,
         category: _selectedCategory,
-        bookmarkedOnly: false, // Maintain full local cache and filter client-side
         search: _searchQuery,
       );
-
-      final filteredVideos = newVideos;
-
-      if (_videos.isNotEmpty && filteredVideos.length > _videos.length) {
-        final diff = filteredVideos.length - _videos.length;
-        _notificationService.showNotification(
-          id: DateTime.now().millisecondsSinceEpoch ~/ 1000,
-          title: "📌 SkimTube — Feed Updated",
-          body: "$diff new byte-sized video digest${diff > 1 ? 's' : ''} available!",
-        );
+      final saved = {for (final b in _bookmarks) b.videoId};
+      for (final v in fresh) {
+        v.isBookmarked = saved.contains(v.videoId);
       }
-
-      _videos = filteredVideos;
-    } catch (e) {
-      _isOnline = false;
-      _videos = [];
+      _videos = fresh;
+      _errorMessage = null;
+      _isOnline = true;
+    } on ApiException catch (e) {
+      _errorMessage = e.message;
+      _isOnline = !e.isNetworkError;
+    } catch (_) {
+      _errorMessage = "Couldn't load your feed. Please try again.";
     } finally {
       _isLoading = false;
-      notifyListeners();
+      _hasLoadedOnce = true;
+      _notify();
     }
   }
 
   Future<void> fetchChannels() async {
-    try {
-      _channels = await _apiService.getChannels();
-      notifyListeners();
-    } catch (_) {}
+    _channels = await _apiService.getLocalChannels();
+    _notify();
   }
 
   void setCategory(String category) {
@@ -145,136 +149,150 @@ class AppProvider with ChangeNotifier {
     }
   }
 
-  void setChannelFilter(String? channelId) {
-    _selectedChannelId = channelId;
-    refreshFeed();
-  }
-
   void toggleBookmarkedOnly() {
     _showBookmarkedOnly = !_showBookmarkedOnly;
-    notifyListeners();
+    _notify();
   }
 
   void setBookmarkedOnly(bool val) {
     if (_showBookmarkedOnly != val) {
       _showBookmarkedOnly = val;
-      notifyListeners();
+      _notify();
     }
   }
 
   void setSearchQuery(String query) {
-    _searchQuery = query;
+    _searchQuery = query.trim();
     refreshFeed();
   }
+
+  bool isBookmarked(String videoId) => _bookmarks.any((b) => b.videoId == videoId);
 
   Future<void> toggleBookmark(VideoModel video) async {
-    video.isBookmarked = !video.isBookmarked;
-    notifyListeners();
+    final existing = _bookmarks.indexWhere((b) => b.videoId == video.videoId);
+    if (existing >= 0) {
+      _bookmarks.removeAt(existing);
+      _setBookmarkFlag(video.videoId, false);
+      _notify();
+      await _apiService.saveBookmarks(_bookmarks);
+      return;
+    }
 
-    try {
-      await _apiService.toggleBookmark(video.videoId);
-    } catch (_) {
-      video.isBookmarked = !video.isBookmarked;
-      notifyListeners();
+    video.isBookmarked = true;
+    _bookmarks.insert(0, video);
+    _setBookmarkFlag(video.videoId, true);
+    _notify();
+    await _apiService.saveBookmarks(_bookmarks);
+
+    if (!video.hasFullSummary) {
+      try {
+        final detail = await _apiService.getVideoDetail(video.videoId)
+          ..isBookmarked = true;
+        final idx = _bookmarks.indexWhere((b) => b.videoId == video.videoId);
+        if (idx >= 0) {
+          _bookmarks[idx] = detail;
+          await _apiService.saveBookmarks(_bookmarks);
+        }
+      } catch (_) {}
     }
   }
 
-  Future<void> addChannel(String channelId, String name) async {
-    await _apiService.addChannel(channelId, name);
-    await fetchChannels();
-    await triggerSync();
+  void _setBookmarkFlag(String videoId, bool value) {
+    for (final v in _videos) {
+      if (v.videoId == videoId) v.isBookmarked = value;
+    }
   }
 
-  Future<void> deleteChannel(String channelId) async {
-    await _apiService.deleteChannel(channelId);
+  /// Adds a channel and starts a sync for it. Returns the resolved channel.
+  Future<ChannelModel> addChannel(String input) async {
+    final channel = await _apiService.addChannel(input);
     await fetchChannels();
-    refreshFeed();
+    unawaited(triggerSync());
+    return channel;
   }
 
-  Future<void> triggerSync() async {
+  /// Removes a channel from this device. Returns its former index for [restoreChannel].
+  Future<int> removeChannel(String channelId) async {
+    final index = await _apiService.removeChannel(channelId);
+    await fetchChannels();
+    _videos = _videos.where((v) => v.channelId != channelId).toList();
+    _notify();
+    return index;
+  }
+
+  Future<void> restoreChannel(ChannelModel channel, int index) async {
+    await _apiService.restoreChannel(channel, index);
+    await fetchChannels();
+    await refreshFeed();
+  }
+
+  /// Starts a server sync for this device's channels, waits for it to finish
+  /// and returns a short user-facing result message.
+  Future<String> triggerSync() async {
+    if (_isSyncing) return 'A sync is already in progress.';
+    if (_channels.isEmpty) return 'Add a channel first.';
     _isSyncing = true;
-    notifyListeners();
-
+    _notify();
+    final before = _videos.map((v) => v.videoId).toSet();
     try {
-      await _apiService.triggerSync();
-      
-      // Active polling: wait for server to finish sync or max 30 seconds
-      for (int i = 0; i < 10; i++) {
-        await Future.delayed(const Duration(seconds: 3));
-        final isSyncingOnServer = await _apiService.checkSyncStatus();
-        if (!isSyncingOnServer) {
-          break; // Server is done syncing!
-        }
+      await _apiService.triggerSync(_channelIds);
+      for (var i = 0; i < maxSyncPolls; i++) {
+        await Future.delayed(syncPollInterval);
+        if (_disposed) return '';
+        if (!await _apiService.checkSyncStatus()) break;
       }
-      
       await refreshFeed();
+      if (_errorMessage != null) return _errorMessage!;
+      final added = _videos.where((v) => !before.contains(v.videoId)).length;
+      if (added > 0) return '$added new digest${added == 1 ? '' : 's'} ready.';
+      return "You're all caught up. No new videos in the last 24 hours.";
+    } on ApiException catch (e) {
+      return e.message;
     } catch (_) {
+      return "Couldn't sync right now. Please try again.";
     } finally {
       _isSyncing = false;
-      notifyListeners();
+      _notify();
     }
   }
 
-  // TTS Audio Player Actions
   Future<void> speakShortSummary(VideoModel video) async {
     if (_isPlayingTts && _currentlySpeakingVideoId == video.videoId) {
       await stopTts();
       return;
     }
-
     await stopTts();
     _currentlySpeakingVideoId = video.videoId;
     _isPlayingTts = true;
-    notifyListeners();
+    _notify();
 
-    await _flutterTts.setLanguage("en-US");
-    await _flutterTts.setPitch(1.0);
-    await _flutterTts.setSpeechRate(0.5);
-    await _flutterTts.speak("${video.title}. ${video.shortSummary}");
+    try {
+      final locale = WidgetsBinding.instance.platformDispatcher.locale.toLanguageTag();
+      final available = await _tts.isLanguageAvailable(locale);
+      await _tts.setLanguage(available == true ? locale : 'en-US');
+      await _tts.setSpeechRate(0.5);
+      await _tts.speak('${video.title}. ${video.shortSummary}');
+    } catch (e) {
+      debugPrint('TTS failed: $e');
+      _resetTts();
+    }
   }
 
   Future<void> stopTts() async {
-    await _flutterTts.stop();
-    _isPlayingTts = false;
-    _currentlySpeakingVideoId = null;
-    notifyListeners();
-  }
-
-  Future<VideoModel> fetchFullVideoDetail(String videoId) async {
-    return await _apiService.getVideoDetail(videoId);
-  }
-
-  Future<void> fetchSchedule() async {
+    if (!_isPlayingTts && _currentlySpeakingVideoId == null) return;
     try {
-      final data = await _apiService.getSchedule();
-      _scheduleEnabled = data['enabled'] == true;
-      
-      final rawHour = data['hour'];
-      if (rawHour != null) {
-        _scheduleHour = (rawHour as num).toInt();
-      } else {
-        _scheduleHour = 8;
-      }
-      
-      final rawMinute = data['minute'];
-      if (rawMinute != null) {
-        _scheduleMinute = (rawMinute as num).toInt();
-      } else {
-        _scheduleMinute = 0;
-      }
-      
-      notifyListeners();
+      await _tts.stop();
     } catch (_) {}
+    _resetTts();
   }
 
-  Future<void> updateSchedule(bool enabled, int hour, int minute) async {
+  /// Full digest from the server, falling back to the on-device bookmark copy.
+  Future<VideoModel> fetchFullVideoDetail(String videoId) async {
     try {
-      await _apiService.updateSchedule(enabled: enabled, hour: hour, minute: minute);
-      _scheduleEnabled = enabled;
-      _scheduleHour = hour;
-      _scheduleMinute = minute;
-      notifyListeners();
+      return await _apiService.getVideoDetail(videoId);
     } catch (_) {
+      final saved = _bookmarks.where((b) => b.videoId == videoId && b.hasFullSummary);
+      if (saved.isNotEmpty) return saved.first;
       rethrow;
     }
   }

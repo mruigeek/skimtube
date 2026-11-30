@@ -1,21 +1,40 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
-import '../models/video.dart';
+
 import '../models/channel.dart';
+import '../models/video.dart';
+
+/// An error with a message that is safe to show to users.
+class ApiException implements Exception {
+  final String message;
+  final bool isNetworkError;
+
+  const ApiException(this.message, {this.isNetworkError = false});
+
+  @override
+  String toString() => message;
+}
 
 class ApiService {
+  ApiService({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+
   static const String _serverUrlKey = 'backend_server_url';
-  
-  // Default server URLs based on platform
+  static const String _channelsKey = 'local_channels_json';
+  static const String _bookmarksKey = 'local_bookmarks_json';
+  static const int maxChannels = 50;
+
+  static const String _offlineMessage = "You're offline or the server can't be reached. Check your connection and try again.";
+
   static String get defaultServerUrl {
     const envUrl = String.fromEnvironment('API_BASE_URL');
-    if (envUrl.isNotEmpty) {
-      return envUrl;
-    }
-    return 'https://skimtube.onrender.com';
+    return envUrl.isNotEmpty ? envUrl : 'https://skimtube.onrender.com';
   }
-
 
   Future<String> getServerUrl() async {
     final prefs = await SharedPreferences.getInstance();
@@ -24,100 +43,93 @@ class ApiService {
 
   Future<void> setServerUrl(String url) async {
     final prefs = await SharedPreferences.getInstance();
-    String formattedUrl = url.trim();
-    if (formattedUrl.endsWith('/')) {
-      formattedUrl = formattedUrl.substring(0, formattedUrl.length - 1);
+    var formatted = url.trim();
+    while (formatted.endsWith('/')) {
+      formatted = formatted.substring(0, formatted.length - 1);
     }
-    await prefs.setString(_serverUrlKey, formattedUrl);
+    await prefs.setString(_serverUrlKey, formatted);
+  }
+
+  Future<http.Response> _send(Future<http.Response> Function(String baseUrl) request) async {
+    final baseUrl = await getServerUrl();
+    try {
+      return await request(baseUrl);
+    } on TimeoutException {
+      throw const ApiException('The server is taking too long to respond. It may be waking up — try again in a moment.',
+          isNetworkError: true);
+    } on SocketException {
+      throw const ApiException(_offlineMessage, isNetworkError: true);
+    } on http.ClientException {
+      throw const ApiException(_offlineMessage, isNetworkError: true);
+    }
+  }
+
+  ApiException _errorFrom(http.Response response, String fallback) {
+    if (response.statusCode == 429) {
+      return const ApiException("You're doing that too often. Please wait a bit and try again.");
+    }
+    if (response.statusCode >= 500) {
+      return const ApiException('The server ran into a problem. Please try again later.');
+    }
+    try {
+      final data = jsonDecode(response.body);
+      final detail = data is Map ? data['detail'] : null;
+      if (detail is String && detail.isNotEmpty && detail.length < 200) {
+        return ApiException(detail);
+      }
+    } catch (_) {}
+    return ApiException(fallback);
   }
 
   Future<bool> checkHealth() async {
     try {
-      final baseUrl = await getServerUrl();
-      final response = await http.get(Uri.parse('$baseUrl/api/health')).timeout(const Duration(seconds: 4));
+      final response = await _send((base) => _client.get(Uri.parse('$base/api/health')).timeout(const Duration(seconds: 6)));
       if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        return data['status'] == 'online';
+        return jsonDecode(response.body)['status'] == 'online';
       }
     } catch (_) {}
     return false;
   }
 
   Future<List<VideoModel>> getVideos({
-    String? channelId,
+    required List<String> channelIds,
     String? category,
-    bool bookmarkedOnly = false,
     String? search,
   }) async {
-    final baseUrl = await getServerUrl();
-    final queryParams = <String, String>{};
-    if (channelId != null && channelId.isNotEmpty) queryParams['channel_id'] = channelId;
+    if (channelIds.isEmpty) return [];
+    final queryParams = <String, String>{'channel_ids': channelIds.take(maxChannels).join(',')};
     if (category != null && category.isNotEmpty && category != 'All') queryParams['category'] = category;
-    if (bookmarkedOnly) queryParams['bookmarked_only'] = 'true';
     if (search != null && search.isNotEmpty) queryParams['search'] = search;
 
-    try {
-      final uri = Uri.parse('$baseUrl/api/videos').replace(queryParameters: queryParams);
-      final response = await http.get(uri).timeout(const Duration(seconds: 8));
-      if (response.statusCode == 200) {
-        final List<dynamic> list = jsonDecode(response.body);
-        final videos = list.map((json) => VideoModel.fromJson(json)).toList();
-        if (videos.isNotEmpty) {
-          return videos;
-        }
-      }
-    } catch (_) {}
-
-    // Smart Fallback: If remote host (e.g. cloud) is empty or unreachable, try local backend server
-    if (!baseUrl.contains('127.0.0.1') && !baseUrl.contains('localhost')) {
-      try {
-        final localUri = Uri.parse('http://127.0.0.1:8000/api/videos').replace(queryParameters: queryParams);
-        final response = await http.get(localUri).timeout(const Duration(seconds: 4));
-        if (response.statusCode == 200) {
-          final List<dynamic> list = jsonDecode(response.body);
-          return list.map((json) => VideoModel.fromJson(json)).toList();
-        }
-      } catch (_) {}
+    final response = await _send((base) => _client
+        .get(Uri.parse('$base/api/videos').replace(queryParameters: queryParams))
+        .timeout(const Duration(seconds: 30)));
+    if (response.statusCode != 200) {
+      throw _errorFrom(response, "Couldn't load your feed.");
     }
-
-    return [];
+    final List<dynamic> list = jsonDecode(response.body);
+    return list.map((json) => VideoModel.fromJson(json as Map<String, dynamic>)).toList();
   }
 
   Future<VideoModel> getVideoDetail(String videoId) async {
-    final baseUrl = await getServerUrl();
-    final uri = Uri.parse('$baseUrl/api/videos/$videoId');
-    final response = await http.get(uri).timeout(const Duration(seconds: 10));
-
-    if (response.statusCode == 200) {
-      return VideoModel.fromJson(jsonDecode(response.body));
-    } else {
-      throw Exception('Failed to fetch video details: ${response.statusCode}');
+    final response = await _send((base) => _client
+        .get(Uri.parse('$base/api/videos/${Uri.encodeComponent(videoId)}'))
+        .timeout(const Duration(seconds: 15)));
+    if (response.statusCode != 200) {
+      throw _errorFrom(response, "Couldn't load the full digest.");
     }
+    return VideoModel.fromJson(jsonDecode(response.body));
   }
 
-  Future<bool> toggleBookmark(String videoId) async {
-    final baseUrl = await getServerUrl();
-    final uri = Uri.parse('$baseUrl/api/videos/$videoId/bookmark');
-    final response = await http.post(uri).timeout(const Duration(seconds: 5));
-
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      return data['is_bookmarked'] ?? false;
-    }
-    return false;
-  }
-
-  static const String _channelsKey = 'local_channels_json';
+  // ── Channels (stored on-device; the server only knows channel IDs) ─────────
 
   Future<List<ChannelModel>> getLocalChannels() async {
     final prefs = await SharedPreferences.getInstance();
     final jsonStr = prefs.getString(_channelsKey);
-    if (jsonStr == null || jsonStr.isEmpty) {
-      return [];
-    }
+    if (jsonStr == null || jsonStr.isEmpty) return [];
     try {
       final List<dynamic> list = jsonDecode(jsonStr);
-      return list.map((json) => ChannelModel.fromJson(json)).toList();
+      return list.map((json) => ChannelModel.fromJson(json)).where((c) => c.channelId.isNotEmpty).toList();
     } catch (_) {
       return [];
     }
@@ -125,182 +137,102 @@ class ApiService {
 
   Future<void> saveLocalChannels(List<ChannelModel> channels) async {
     final prefs = await SharedPreferences.getInstance();
-    final jsonStr = jsonEncode(channels.map((c) => {
-      'channel_id': c.channelId,
-      'name': c.name,
-    }).toList());
-    await prefs.setString(_channelsKey, jsonStr);
+    await prefs.setString(_channelsKey, jsonEncode(channels.map((c) => c.toJson()).toList()));
   }
 
-  Future<List<ChannelModel>> getChannels() async {
-    try {
-      final baseUrl = await getServerUrl();
-      final uri = Uri.parse('$baseUrl/api/channels');
-      final response = await http.get(uri).timeout(const Duration(seconds: 5));
-      if (response.statusCode == 200) {
-        final List<dynamic> list = jsonDecode(response.body);
-        final serverChannels = list.map((json) => ChannelModel.fromJson(json)).toList();
-        
-        final local = await getLocalChannels();
-        bool modified = false;
-        for (final sc in serverChannels) {
-          if (!local.any((lc) => lc.channelId == sc.channelId)) {
-            local.add(sc);
-            modified = true;
-          }
-        }
-        if (modified) {
-          await saveLocalChannels(local);
-        }
-        return local;
-      }
-    } catch (_) {}
-    return getLocalChannels();
-  }
-
-  Future<ChannelModel> addChannel(String channelId, String name) async {
+  /// Resolves a handle, URL or channel ID on the server and saves it on this device.
+  Future<ChannelModel> addChannel(String input) async {
+    final value = input.trim();
+    if (value.isEmpty) {
+      throw const ApiException('Enter a YouTube channel @handle, URL or channel ID.');
+    }
     final local = await getLocalChannels();
-    final existingLocal = local.firstWhere(
-      (c) => c.channelId == channelId || c.name.toLowerCase() == name.toLowerCase(),
-      orElse: () => ChannelModel(id: 0, channelId: '', name: '', createdAt: ''),
-    );
-
-    if (existingLocal.channelId.isNotEmpty) {
-      return existingLocal;
+    if (local.length >= maxChannels) {
+      throw const ApiException('You can follow up to $maxChannels channels. Remove one to add another.');
     }
 
-    final baseUrl = await getServerUrl();
-    final uri = Uri.parse('$baseUrl/api/channels');
-
-    try {
-      final response = await http.post(
-        uri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'channel_id': channelId, 'name': name}),
-      ).timeout(const Duration(seconds: 15));
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final resolvedChannel = ChannelModel.fromJson(jsonDecode(response.body));
-        if (!local.any((c) => c.channelId == resolvedChannel.channelId)) {
-          local.add(resolvedChannel);
-          await saveLocalChannels(local);
-        }
-        return resolvedChannel;
-      } else {
-        final data = jsonDecode(response.body);
-        final detail = (data['detail'] ?? data['error'] ?? data['message'] ?? '').toString();
-        if (detail.toLowerCase().contains('already exist')) {
-          final newCh = ChannelModel(
-            id: DateTime.now().millisecondsSinceEpoch,
-            channelId: channelId,
-            name: name,
-            createdAt: DateTime.now().toIso8601String(),
-          );
-          if (!local.any((c) => c.channelId == channelId)) {
-            local.add(newCh);
-            await saveLocalChannels(local);
-          }
-          return newCh;
-        }
-        throw Exception(detail.isNotEmpty ? detail : 'Failed to add channel');
-      }
-    } catch (e) {
-      if (e.toString().toLowerCase().contains('already exist')) {
-        final newCh = ChannelModel(
-          id: DateTime.now().millisecondsSinceEpoch,
-          channelId: channelId,
-          name: name,
-          createdAt: DateTime.now().toIso8601String(),
-        );
-        if (!local.any((c) => c.channelId == channelId)) {
-          local.add(newCh);
-          await saveLocalChannels(local);
-        }
-        return newCh;
-      }
-      // If network exception occurs, save channel locally to prevent blocking user
-      final newCh = ChannelModel(
-        id: DateTime.now().millisecondsSinceEpoch,
-        channelId: channelId,
-        name: name,
-        createdAt: DateTime.now().toIso8601String(),
-      );
-      if (!local.any((c) => c.channelId == channelId)) {
-        local.add(newCh);
-        await saveLocalChannels(local);
-      }
-      return newCh;
-    }
-  }
-
-  Future<void> deleteChannel(String channelId) async {
-    final local = await getLocalChannels();
-    local.removeWhere((c) => c.channelId == channelId);
-    await saveLocalChannels(local);
-
-    try {
-      final baseUrl = await getServerUrl();
-      final uri = Uri.parse('$baseUrl/api/channels/$channelId');
-      await http.delete(uri).timeout(const Duration(seconds: 5));
-    } catch (_) {}
-  }
-
-  Future<void> triggerSync() async {
-    final local = await getLocalChannels();
-    final baseUrl = await getServerUrl();
-    
-    for (final ch in local) {
-      try {
-        final uri = Uri.parse('$baseUrl/api/channels');
-        await http.post(
-          uri,
+    final response = await _send((base) => _client
+        .post(
+          Uri.parse('$base/api/channels'),
           headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'channel_id': ch.channelId, 'name': ch.name}),
-        ).timeout(const Duration(seconds: 5));
-      } catch (_) {}
+          body: jsonEncode({'channel_id': value}),
+        )
+        .timeout(const Duration(seconds: 45)));
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw _errorFrom(response, "Couldn't add that channel.");
     }
 
-    final uri = Uri.parse('$baseUrl/api/sync');
-    await http.post(uri).timeout(const Duration(seconds: 5));
+    final channel = ChannelModel.fromJson(jsonDecode(response.body));
+    if (local.any((c) => c.channelId == channel.channelId)) {
+      throw ApiException('You already follow ${channel.name}.');
+    }
+    local.add(channel);
+    await saveLocalChannels(local);
+    return channel;
+  }
+
+  Future<int> removeChannel(String channelId) async {
+    final local = await getLocalChannels();
+    final index = local.indexWhere((c) => c.channelId == channelId);
+    if (index >= 0) {
+      local.removeAt(index);
+      await saveLocalChannels(local);
+    }
+    return index;
+  }
+
+  Future<void> restoreChannel(ChannelModel channel, int index) async {
+    final local = await getLocalChannels();
+    if (local.any((c) => c.channelId == channel.channelId)) return;
+    local.insert(index.clamp(0, local.length), channel);
+    await saveLocalChannels(local);
+  }
+
+  // ── Sync ──────────────────────────────────────────────────────────────────
+
+  /// Returns true if a new sync started, false if one was already running.
+  Future<bool> triggerSync(List<String> channelIds) async {
+    if (channelIds.isEmpty) return false;
+    final response = await _send((base) => _client
+        .post(
+          Uri.parse('$base/api/sync'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'channel_ids': channelIds.take(maxChannels).toList()}),
+        )
+        .timeout(const Duration(seconds: 45)));
+    if (response.statusCode != 200) {
+      throw _errorFrom(response, "Couldn't start a sync.");
+    }
+    return jsonDecode(response.body)['status'] == 'sync_started';
   }
 
   Future<bool> checkSyncStatus() async {
     try {
-      final baseUrl = await getServerUrl();
-      final uri = Uri.parse('$baseUrl/api/sync/status');
-      final response = await http.get(uri).timeout(const Duration(seconds: 4));
+      final response = await _send(
+          (base) => _client.get(Uri.parse('$base/api/sync/status')).timeout(const Duration(seconds: 8)));
       if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        return data['is_syncing'] ?? false;
+        return jsonDecode(response.body)['is_syncing'] ?? false;
       }
     } catch (_) {}
     return false;
   }
 
-  Future<Map<String, dynamic>> getSchedule() async {
-    final baseUrl = await getServerUrl();
-    final uri = Uri.parse('$baseUrl/api/schedule');
-    final response = await http.get(uri).timeout(const Duration(seconds: 5));
-    if (response.statusCode == 200) {
-      return jsonDecode(response.body) as Map<String, dynamic>;
+  // ── Bookmarks (full copies stored on-device so they survive server cleanup) ─
+
+  Future<List<VideoModel>> getBookmarks() async {
+    final prefs = await SharedPreferences.getInstance();
+    final jsonStr = prefs.getString(_bookmarksKey);
+    if (jsonStr == null || jsonStr.isEmpty) return [];
+    try {
+      final List<dynamic> list = jsonDecode(jsonStr);
+      return list.map((json) => VideoModel.fromJson(json)..isBookmarked = true).toList();
+    } catch (_) {
+      return [];
     }
-    throw Exception('Failed to get schedule');
   }
 
-  Future<void> updateSchedule({required bool enabled, required int hour, required int minute}) async {
-    final baseUrl = await getServerUrl();
-    final uri = Uri.parse('$baseUrl/api/schedule');
-    final response = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'enabled': enabled,
-        'hour': hour,
-        'minute': minute,
-      }),
-    ).timeout(const Duration(seconds: 5));
-    if (response.statusCode != 200) {
-      throw Exception('Failed to update schedule');
-    }
+  Future<void> saveBookmarks(List<VideoModel> bookmarks) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_bookmarksKey, jsonEncode(bookmarks.map((v) => v.toJson()).toList()));
   }
 }

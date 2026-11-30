@@ -1,77 +1,77 @@
-# YouTube Channel Summarizer
+# SkimTube
 
-A local-first Python automation project that monitors specific YouTube channels for new videos within the last 24 hours, fetches transcripts, and generates concise summaries locally using Gemma 3 4B via Ollama.
+Byte-sized AI summaries of the latest videos from the YouTube channels you follow.
 
-## Features
-- **Local-first**: Uses local Ollama instance to generate summaries, keeping your data private.
-- **Deduplication**: Remembers processed videos in a `state.json` file.
-- **Transcript Fetching**: Utilizes `youtube-transcript-api` to pull available captions. 
-  - *Note:* `youtube-transcript-api` may fail (e.g. "no element found"). In this case, the script falls back to downloading subtitles using `yt-dlp` to improve reliability. Audio transcription is intentionally not implemented yet.
-- **Markdown Outputs**: Saves clean, formatted summaries for each video.
-- **Cron-friendly**: Designed to be run periodically via a scheduler.
+- **`backend/`** — FastAPI service. Reads public YouTube RSS feeds, fetches transcripts, and writes a short card summary plus a structured "deep digest" with Gemini or a local Ollama model.
+- **`mobile/`** — Flutter app (Android, iOS, web). Swipeable card feed, full digests, read-aloud, sharing and on-device bookmarks.
 
-## Setup Instructions
+## How it works
 
-### 1. Prerequisites
-- **Python 3.8+**
-- **Ollama**: Download and install Ollama from [ollama.com](https://ollama.com).
+1. The app stores the channels you follow **on your device**. Adding a channel sends the @handle/URL/ID to the server, which resolves it to a channel ID (only `youtube.com` URLs are accepted).
+2. The app asks the server for videos from *its own* channel IDs (`GET /api/videos?channel_ids=…`). There are no accounts; devices never see each other's feeds.
+3. A sync (`POST /api/sync`) fetches videos from the last 24 hours, gets transcripts, and summarizes them. Summaries older than 24 hours are purged; bookmarks are full copies kept on the device.
 
-### 2. Install Ollama and Pull Model
-Once Ollama is installed, run the following in your terminal to pull the Gemma 3 4B model:
-```bash
-ollama run gemma3:4b
-```
-*(You can exit the interactive prompt by pressing Ctrl+D once the model is downloaded).*
-
-Ensure the Ollama application is running in the background. It typically serves the API on `http://localhost:11434`.
-
-### 3. Install Python Dependencies
-Create a virtual environment (optional but recommended) and install the dependencies:
-```bash
-python -m venv venv
-source venv/bin/activate  # On Windows use: venv\Scripts\activate
-pip install -r backend/requirements.txt
-```
-
-### 4. Configuration
-Edit the `channels.json` file to include the YouTube channels you wish to monitor:
-```json
-{
-  "channels": [
-    {
-      "name": "Channel Name",
-      "channel_id": "UCxxxxxxx"
-    }
-  ]
-}
-```
-
-### 5. Running the Script
-Run the script manually:
-```bash
-python backend/app.py
-```
-You will see output in the console, and summaries will be saved as Markdown files in the `summaries/` directory.
-
-## Cron Setup Example
-To run the script safely every hour, you can add it to your crontab.
-Open your crontab by typing:
-```bash
-crontab -e
-```
-Add the following line (make sure to replace `/path/to/project` with the actual absolute path to your project, and the python path with the absolute path to your virtual environment's python executable):
+## Backend
 
 ```bash
-0 * * * * cd /path/to/project && /path/to/project/venv/bin/python main.py >> output.log 2>&1
+python -m venv .venv && source .venv/bin/activate
+pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+cp .env.example .env   # then edit
+uvicorn backend.app:app --reload
+python -m pytest backend/tests -q
 ```
 
-## Troubleshooting
+With no `DATABASE_URL` the backend uses SQLite at `backend/summarizer.db`. With no `GEMINI_API_KEY` it uses Ollama (`ollama pull gemma3:4b`).
 
-- **Connection Error to Ollama:** Ensure Ollama is running and accessible at `http://localhost:11434`.
-- **"Model not found" Error:** Make sure you have pulled the correct model: `ollama pull gemma3:4b`.
-- **Transcript not found:** Some videos do not have captions enabled or are restricted. The script will simply skip summarization for these.
+### Environment variables
 
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | SQLite file | Postgres URL for durable hosting (e.g. Supabase free tier). |
+| `ADMIN_API_KEY` | unset (admin API disabled) | Required in the `X-Admin-Key` header for admin endpoints. |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | unset / `gemini-2.5-flash` | Use Gemini for summaries. |
+| `OLLAMA_API_URL` / `OLLAMA_MODEL` | localhost / `gemma3:4b` | Local LLM fallback. |
+| `TRANSCRIPTAPI_KEY` | unset | Optional transcript fallback. |
+| `ALLOWED_ORIGINS` | `*` | Comma-separated CORS origins. |
+| `ENABLE_SCHEDULER` | `true` | In-process daily sync. Set `false` on hosts that sleep. |
+| `MAX_VIDEOS_PER_SYNC` | `40` | Caps LLM calls per sync. |
+| `CHANNEL_IDLE_DAYS` | `7` | Daily sync skips channels no device has requested for this long. |
+| `RATE_LIMIT_CHANNEL_ADDS` / `RATE_LIMIT_SYNCS` / `RATE_LIMIT_SYNCS_GLOBAL` | `20` / `6` / `30` per hour | Abuse and quota protection. |
 
+### API
 
-few channels 
+| Endpoint | Access | Notes |
+|---|---|---|
+| `GET /api/health` | public | Status and LLM provider. |
+| `GET /api/videos?channel_ids=UC…,UC…` | public | Max 50 IDs. Optional `category`, `search`, `limit`, `offset`. |
+| `GET /api/videos/{video_id}` | public | Full digest. |
+| `POST /api/channels` `{"channel_id": "@handle"}` | public, rate limited | Resolves and registers a channel. |
+| `POST /api/sync` `{"channel_ids": [...]}` | public, rate limited | Syncs the given registered channels. |
+| `GET /api/sync/status` | public | |
+| `POST /api/sync` (no body) | admin | Syncs every recently requested channel. |
+| `GET /api/channels`, `DELETE /api/channels/{id}`, `GET/POST /api/schedule` | admin | |
 
+### Deploying on free tiers
+
+1. **Database:** create a free Supabase project and copy the Postgres connection string (Session pooler) into `DATABASE_URL`. Render's free disk is wiped on every restart, so SQLite there loses all data.
+2. **Render web service:** build `pip install -r requirements.txt`, start `uvicorn backend.app:app --host 0.0.0.0 --port $PORT`. Set `DATABASE_URL`, `ADMIN_API_KEY`, `GEMINI_API_KEY`, and `ENABLE_SCHEDULER=false`.
+3. **Daily sync:** add repository secrets `SKIMTUBE_API_URL` and `ADMIN_API_KEY`. `.github/workflows/daily-sync.yml` wakes the API and runs the sync at 08:00 IST.
+
+## Mobile app
+
+```bash
+cd mobile
+flutter pub get
+flutter run --dart-define=API_BASE_URL=http://10.0.2.2:8000   # Android emulator → local backend
+flutter analyze && flutter test
+```
+
+Without `API_BASE_URL` the app uses `https://skimtube.onrender.com`.
+
+## CI
+
+`.github/workflows/ci.yml` runs backend pytest, `flutter analyze` and `flutter test` on every PR.
+
+## Privacy
+
+See [PRIVACY_POLICY.md](PRIVACY_POLICY.md).

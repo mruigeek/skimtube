@@ -7,24 +7,22 @@ A local-first Python script that monitors YouTube channels for new videos (last 
 ## Architecture
 
 ```
-channels.json       → list of channels to monitor (name + channel_id)
-state.json          → deduplication log of processed video IDs
-main.py             → single-file orchestration script
-summaries/          → output .md files, one per video
-downloads/          → temp folder for yt-dlp subtitle files (auto-cleaned)
+backend/app.py        → FastAPI API (per-device feeds via channel_ids, admin endpoints behind X-Admin-Key)
+backend/pipeline.py   → RSS → transcript → LLM (Gemini or Ollama) summarization pipeline
+backend/database.py   → SQLAlchemy models; SQLite locally, Postgres via DATABASE_URL
+backend/security.py   → YouTube-only input validation, rate limiting, admin auth
+backend/tests/        → pytest suite
+mobile/               → Flutter app; channels and bookmarks are stored on-device
 ```
 
 ## Data Flow
 
-1. Load `channels.json` → iterate each channel
+1. The app sends its followed channel IDs to `POST /api/sync` (or the daily GitHub Actions cron calls it with the admin key)
 2. Fetch YouTube RSS feed (`feedparser`) → filter videos published in last 24h
-3. Skip already-processed video IDs (checked against `state.json`)
-4. Fetch transcript via two fallback methods:
-   - Primary: `youtube-transcript-api`
-   - Fallback: `yt-dlp` subtitle download → VTT → plain text
-5. Send transcript + video title to local Ollama API → get summary
-6. Save summary as `.md` in `summaries/` and print to terminal
-7. Mark video ID as processed in `state.json`
+3. Skip videos already in the database
+4. Fetch transcript (`youtube-transcript-api`, then TranscriptAPI, then `yt-dlp` subtitles)
+5. Send transcript + title to the LLM → short card summary + structured digest
+6. Store in the database; purge rows older than 24h
 
 ## Known Issues (Pre-Fix State)
 
@@ -49,10 +47,9 @@ Summaries should feel like notes from an expert who watched the video, not a bot
 
 | File | Purpose |
 |------|---------|
-| `main.py` | Full pipeline logic |
-| `channels.json` | Channel registry |
-| `state.json` | Processed video deduplication |
-| `requirements.txt` | Python deps (feedparser, requests, youtube-transcript-api, yt-dlp) |
+| `backend/pipeline.py` | Summarization pipeline |
+| `backend/app.py` | API |
+| `backend/requirements.txt` | Python deps |
 
 ## Environment
 

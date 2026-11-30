@@ -20,3 +20,11 @@ summaries/
 *.db
 backend/*.db
 /backend/summarizer.db
+
+# Test / tooling caches
+.pytest_cache/
+mobile/android/build/
+
+# Legacy generated artifacts
+feed.xml
+state.json

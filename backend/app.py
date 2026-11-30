@@ -1,117 +1,162 @@
 from __future__ import annotations
-import os
-import sys
-import re
-import json
-from typing import Optional
-import datetime
-from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Query
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from sqlalchemy.orm import Session
-from apscheduler.schedulers.background import BackgroundScheduler
-import requests
 
-# Add root project path to sys.path
+import datetime
+import json
+import logging
+import os
+import re
+import sys
+from contextlib import asynccontextmanager
+from html import unescape
+from typing import Optional
+from urllib.parse import urlparse
+
+import feedparser
+import requests
+from apscheduler.schedulers.background import BackgroundScheduler
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
+from sqlalchemy.orm import Session
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
-    from backend.database import init_db, get_db, Channel, Video, SessionLocal
-    from backend.pipeline import process_all_channels, OLLAMA_API_URL, OLLAMA_MODEL
+    from backend import pipeline
+    from backend.database import Channel, Video, get_db, init_db, utcnow
+    from backend.security import (
+        YOUTUBE_HOSTS, RateLimiter, client_ip, enforce, is_admin, is_valid_channel_id,
+        is_valid_video_id, normalize_channel_input, require_admin,
+    )
 except ModuleNotFoundError:
-    from database import init_db, get_db, Channel, Video, SessionLocal
-    from pipeline import process_all_channels, OLLAMA_API_URL, OLLAMA_MODEL
+    import pipeline
+    from database import Channel, Video, get_db, init_db, utcnow
+    from security import (
+        YOUTUBE_HOSTS, RateLimiter, client_ip, enforce, is_admin, is_valid_channel_id,
+        is_valid_video_id, normalize_channel_input, require_admin,
+    )
 
-app = FastAPI(
-    title="YouTube Summarizer & InShorts API",
-    description="Backend API serving byte-sized video summaries for Android and iOS mobile app.",
-    version="1.0.0",
-)
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("skimtube.api")
 
-# CORS setup with configurable origins
-ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
+MAX_CHANNELS_PER_REQUEST = 50
+MAX_TOTAL_CHANNELS = int(os.getenv("MAX_TOTAL_CHANNELS", "500"))
+SCHEDULE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schedule_settings.json")
+DEFAULT_SCHEDULE = {"enabled": True, "hour": 8, "minute": 0}
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-)
+channel_add_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_CHANNEL_ADDS", "20")), window_seconds=3600)
+sync_ip_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_SYNCS", "6")), window_seconds=3600)
+sync_global_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_SYNCS_GLOBAL", "30")), window_seconds=3600)
+read_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_READS", "300")), window_seconds=60)
 
-# Scheduler for daily background feed processing
-scheduler = BackgroundScheduler()
+scheduler = BackgroundScheduler(timezone="UTC")
 
-def load_schedule_settings():
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schedule_settings.json")
-    if not os.path.exists(path):
-        default = {"enabled": True, "hour": 8, "minute": 0}
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(default, f)
-        return default
+
+# ---------------------------------------------------------------------------
+# Schedule settings (admin only)
+# ---------------------------------------------------------------------------
+
+def load_schedule_settings() -> dict:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read().strip()
-            if not content:
-                raise ValueError("Empty file")
-            return json.loads(content)
-    except Exception:
-        default = {"enabled": True, "hour": 8, "minute": 0}
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(default, f)
-        return default
+        with open(SCHEDULE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {**DEFAULT_SCHEDULE, **{k: data[k] for k in DEFAULT_SCHEDULE if k in data}}
+    except (OSError, ValueError):
+        return dict(DEFAULT_SCHEDULE)
 
-def save_schedule_settings(settings):
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schedule_settings.json")
-    with open(path, "w", encoding="utf-8") as f:
+
+def save_schedule_settings(settings: dict):
+    with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
         json.dump(settings, f)
 
+
 def update_active_scheduler_job():
-    settings = load_schedule_settings()
-    
-    # Remove existing job if it exists
     if scheduler.get_job("daily_rss_check"):
         scheduler.remove_job("daily_rss_check")
-        
+    settings = load_schedule_settings()
     if settings.get("enabled", True):
         scheduler.add_job(
-            process_all_channels,
+            pipeline.process_all_channels,
             "cron",
-            hour=settings.get("hour", 8),
-            minute=settings.get("minute", 0),
+            hour=settings["hour"],
+            minute=settings["minute"],
             id="daily_rss_check",
-            replace_existing=True
+            replace_existing=True,
         )
 
-@app.on_event("startup")
-def on_startup():
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
     init_db()
-    scheduler.start()
-    update_active_scheduler_job()
+    if os.getenv("ENABLE_SCHEDULER", "true").lower() == "true":
+        scheduler.start()
+        update_active_scheduler_job()
+    yield
+    if scheduler.running:
+        scheduler.shutdown(wait=False)
 
-@app.on_event("shutdown")
-def on_shutdown():
-    scheduler.shutdown()
+
+app = FastAPI(
+    title="SkimTube API",
+    description="Serves byte-sized YouTube video summaries to the SkimTube mobile app.",
+    version="1.1.0",
+    lifespan=lifespan,
+    docs_url="/docs" if os.getenv("ENABLE_DOCS", "true").lower() == "true" else None,
+    redoc_url=None,
+)
+
+_origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Admin-Key"],
+)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
 # ---------------------------------------------------------------------------
-# Pydantic Schemas
+# Schemas
 # ---------------------------------------------------------------------------
+
+def _as_utc(value: datetime.datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.timezone.utc)
+    return value.isoformat()
+
 
 class ChannelCreate(BaseModel):
-    channel_id: str
-    name: str
+    channel_id: str = Field(min_length=1, max_length=300, description="Channel ID, @handle or youtube.com URL")
+    name: Optional[str] = Field(default=None, max_length=200)
+
 
 class ChannelResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     channel_id: str
     name: str
     created_at: datetime.datetime
 
-    class Config:
-        from_attributes = True
+    @field_serializer("created_at")
+    def _ser_created(self, v: datetime.datetime) -> str:
+        return _as_utc(v)
+
 
 class VideoFeedResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     video_id: str
     channel_id: str
@@ -121,179 +166,257 @@ class VideoFeedResponse(BaseModel):
     thumbnail_url: str
     short_summary: str
     content_type: str
-    is_bookmarked: bool
     label_api: Optional[str] = None
     label_local: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    @field_serializer("published_at")
+    def _ser_published(self, v: datetime.datetime) -> str:
+        return _as_utc(v)
+
 
 class VideoDetailResponse(VideoFeedResponse):
     summary_api: Optional[str] = None
     summary_local: Optional[str] = None
-    summary_file: Optional[str] = None
+
 
 class ScheduleSettings(BaseModel):
     enabled: bool
-    hour: int
-    minute: int
+    hour: int = Field(ge=0, le=23)
+    minute: int = Field(ge=0, le=59)
+
+
+class SyncRequest(BaseModel):
+    channel_ids: list[str] = Field(default_factory=list, max_length=MAX_CHANNELS_PER_REQUEST)
 
 
 # ---------------------------------------------------------------------------
-# API Endpoints
+# Helpers
+# ---------------------------------------------------------------------------
+
+def parse_channel_ids(raw: Optional[str]) -> list[str]:
+    if not raw:
+        return []
+    ids = []
+    for part in raw.split(","):
+        cid = part.strip()
+        if cid and is_valid_channel_id(cid) and cid not in ids:
+            ids.append(cid)
+    if len(ids) > MAX_CHANNELS_PER_REQUEST:
+        raise HTTPException(status_code=400, detail=f"At most {MAX_CHANNELS_PER_REQUEST} channels per request.")
+    return ids
+
+
+def touch_channels(db: Session, channel_ids: list[str]):
+    """Record that a client still follows these channels so the daily sync keeps them."""
+    if not channel_ids:
+        return
+    cutoff = utcnow() - datetime.timedelta(hours=1)
+    db.query(Channel).filter(
+        Channel.channel_id.in_(channel_ids),
+        (Channel.last_requested_at == None) | (Channel.last_requested_at < cutoff),  # noqa: E711
+    ).update({Channel.last_requested_at: utcnow()}, synchronize_session=False)
+    db.commit()
+
+
+_YT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Cookie": "CONSENT=YES+1",
+}
+_CHANNEL_ID_PATTERNS = [
+    re.compile(r"youtube\.com/feeds/videos\.xml\?channel_id=(UC[A-Za-z0-9_-]{22})"),
+    re.compile(r'itemprop="channelId"\s+content="(UC[A-Za-z0-9_-]{22})"'),
+    re.compile(r'<link rel="canonical" href="https://www\.youtube\.com/channel/(UC[A-Za-z0-9_-]{22})"'),
+    re.compile(r'"externalId":"(UC[A-Za-z0-9_-]{22})"'),
+]
+
+
+def _fetch_youtube_page(url: str) -> Optional[str]:
+    """GET a youtube.com page, following redirects only while they stay on YouTube hosts."""
+    for _ in range(4):
+        resp = requests.get(url, headers=_YT_HEADERS, timeout=10, allow_redirects=False)
+        if resp.is_redirect or resp.is_permanent_redirect:
+            nxt = requests.compat.urljoin(url, resp.headers.get("location", ""))
+            if (urlparse(nxt).hostname or "").lower() not in YOUTUBE_HOSTS | {"consent.youtube.com"}:
+                return None
+            url = nxt
+            continue
+        return resp.text if resp.status_code == 200 else None
+    return None
+
+
+def resolve_channel_id(input_str: str) -> Optional[str]:
+    target = normalize_channel_input(input_str)
+    if not target:
+        return None
+    if is_valid_channel_id(target):
+        return target
+    try:
+        html = _fetch_youtube_page(target)
+    except requests.exceptions.RequestException:
+        return None
+    if not html:
+        return None
+    for pattern in _CHANNEL_ID_PATTERNS:
+        match = pattern.search(html)
+        if match:
+            return match.group(1)
+    return None
+
+
+def fetch_channel_title(channel_id: str) -> Optional[str]:
+    """Look up the channel name from its public RSS feed (also proves the channel exists)."""
+    try:
+        resp = requests.get(
+            f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}", headers=_YT_HEADERS, timeout=10
+        )
+        if resp.status_code != 200:
+            return None
+        title = (feedparser.parse(resp.content).feed.get("title") or "").strip()
+        return unescape(title)[:200] or None
+    except requests.exceptions.RequestException:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Public endpoints
 # ---------------------------------------------------------------------------
 
 @app.get("/api/health")
 def check_health():
-    ollama_status = False
-    try:
-        r = requests.get("http://localhost:11434/api/tags", timeout=3)
-        if r.status_code == 200:
-            ollama_status = True
-    except Exception:
-        ollama_status = False
-
+    provider = pipeline.llm_provider()
     return {
         "status": "online",
-        "timestamp": datetime.datetime.utcnow().isoformat(),
-        "ollama_connected": ollama_status,
-        "ollama_model": OLLAMA_MODEL,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "llm_provider": provider,
+        "llm_connected": pipeline.llm_available(),
+        "is_syncing": pipeline.is_syncing(),
     }
-
-@app.get("/api/schedule", response_model=ScheduleSettings)
-def get_schedule():
-    return load_schedule_settings()
-
-@app.post("/api/schedule", response_model=ScheduleSettings)
-def post_schedule(settings: ScheduleSettings):
-    data = settings.model_dump() if hasattr(settings, "model_dump") else settings.dict()
-    save_schedule_settings(data)
-    update_active_scheduler_job()
-    return settings
 
 
 @app.get("/api/videos", response_model=list[VideoFeedResponse])
 def get_videos(
+    request: Request,
+    channel_ids: Optional[str] = Query(default=None, description="Comma-separated channel IDs the device follows"),
     channel_id: Optional[str] = None,
-    category: Optional[str] = None,
-    bookmarked_only: bool = False,
-    search: Optional[str] = None,
+    category: Optional[str] = Query(default=None, max_length=32),
+    search: Optional[str] = Query(default=None, max_length=100),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    x_admin_key: Optional[str] = Header(default=None),
     db: Session = Depends(get_db),
 ):
+    enforce(read_limiter, client_ip(request))
+    ids = parse_channel_ids(channel_ids)
+    if channel_id and is_valid_channel_id(channel_id):
+        ids = [channel_id] if not ids or channel_id in ids else []
+        if not ids:
+            return []
+
     query = db.query(Video)
+    if ids:
+        query = query.filter(Video.channel_id.in_(ids))
+        touch_channels(db, ids)
+    elif not is_admin(x_admin_key):
+        # Feeds are per-device: without channel IDs there is nothing to show.
+        return []
 
-    if channel_id:
-        query = query.filter(Video.channel_id == channel_id)
-    if category and category.lower() != 'all':
+    if category and category.lower() != "all":
         query = query.filter(Video.content_type == category.lower())
-    if bookmarked_only:
-        query = query.filter(Video.is_bookmarked == True)
     if search:
-        search_pattern = f"%{search}%"
         query = query.filter(
-            (Video.title.ilike(search_pattern)) | 
-            (Video.short_summary.ilike(search_pattern)) | 
-            (Video.channel_name.ilike(search_pattern))
+            Video.title.contains(search, autoescape=True)
+            | Video.short_summary.contains(search, autoescape=True)
+            | Video.channel_name.contains(search, autoescape=True)
         )
-
-    videos = query.order_by(Video.published_at.desc()).all()
-    return videos
+    return query.order_by(Video.published_at.desc()).offset(offset).limit(limit).all()
 
 
 @app.get("/api/videos/{video_id}", response_model=VideoDetailResponse)
-def get_video_detail(video_id: str, db: Session = Depends(get_db)):
+def get_video_detail(video_id: str, request: Request, db: Session = Depends(get_db)):
+    enforce(read_limiter, client_ip(request))
+    if not is_valid_video_id(video_id):
+        raise HTTPException(status_code=404, detail="Video not found")
     video = db.query(Video).filter(Video.video_id == video_id).first()
     if not video:
         raise HTTPException(status_code=404, detail="Video not found")
     return video
 
 
-@app.post("/api/videos/{video_id}/bookmark")
-def toggle_bookmark(video_id: str, db: Session = Depends(get_db)):
-    video = db.query(Video).filter(Video.video_id == video_id).first()
-    if not video:
-        raise HTTPException(status_code=404, detail="Video not found")
-    
-    video.is_bookmarked = not video.is_bookmarked
-    db.commit()
-    return {"video_id": video_id, "is_bookmarked": video.is_bookmarked}
-
-
-@app.get("/api/channels", response_model=list[ChannelResponse])
-def get_channels(db: Session = Depends(get_db)):
-    return db.query(Channel).order_by(Channel.name.asc()).all()
-
-
-def resolve_channel_id(input_str: str) -> Optional[str]:
-    input_str = input_str.strip()
-    
-    # 1. Check if it's already a valid channel ID
-    if re.match(r"^UC[a-zA-Z0-9_-]{22}$", input_str):
-        return input_str
-        
-    # 2. Extract handle or construct URL
-    url = None
-    if input_str.startswith("http://") or input_str.startswith("https://"):
-        url = input_str
-    elif input_str.startswith("@"):
-        url = f"https://www.youtube.com/{input_str}"
-    else:
-        url = f"https://www.youtube.com/@{input_str}"
-        
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9"
-    }
-    
-    try:
-        resp = requests.get(url, headers=headers, timeout=15)
-        if resp.status_code != 200:
-            return None
-            
-        html = resp.text
-        
-        # Method 1: Look for RSS feed link
-        match = re.search(r"youtube\.com/feeds/videos\.xml\?channel_id=(UC[a-zA-Z0-9_-]{22})", html)
-        if match:
-            return match.group(1)
-            
-        # Method 2: Look for itemprop="channelId"
-        match = re.search(r'itemprop="channelId"\s+content="(UC[a-zA-Z0-9_-]{22})"', html)
-        if match:
-            return match.group(1)
-            
-        # Method 3: Look for link rel="alternate"
-        match = re.search(r'href="https://www\.youtube\.com/channel/(UC[a-zA-Z0-9_-]{22})"', html)
-        if match:
-            return match.group(1)
-            
-    except Exception:
-        pass
-        
-    return None
-
-
 @app.post("/api/channels", response_model=ChannelResponse)
-def add_channel(channel: ChannelCreate, db: Session = Depends(get_db)):
+def add_channel(channel: ChannelCreate, request: Request, db: Session = Depends(get_db)):
+    enforce(channel_add_limiter, client_ip(request), "Too many channels added. Please try again in an hour.")
+    if not normalize_channel_input(channel.channel_id):
+        raise HTTPException(status_code=422, detail="Enter a YouTube channel @handle, channel URL or channel ID.")
+
     resolved_id = resolve_channel_id(channel.channel_id)
     if not resolved_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Could not resolve the channel handle or URL to a valid YouTube Channel ID."
-        )
+        raise HTTPException(status_code=404, detail="We couldn't find that YouTube channel. Check the handle or URL.")
 
     existing = db.query(Channel).filter(Channel.channel_id == resolved_id).first()
     if existing:
+        touch_channels(db, [resolved_id])
         return existing
 
-    new_ch = Channel(channel_id=resolved_id, name=channel.name.strip())
+    if db.query(Channel).count() >= MAX_TOTAL_CHANNELS:
+        raise HTTPException(status_code=503, detail="This server is at capacity. Please try again later.")
+
+    name = fetch_channel_title(resolved_id)
+    if not name:
+        raise HTTPException(status_code=404, detail="We couldn't find that YouTube channel. Check the handle or URL.")
+
+    new_ch = Channel(channel_id=resolved_id, name=name, last_requested_at=utcnow())
     db.add(new_ch)
     db.commit()
     db.refresh(new_ch)
     return new_ch
 
 
-@app.delete("/api/channels/{channel_id}")
+@app.post("/api/sync")
+def trigger_sync(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    body: Optional[SyncRequest] = None,
+    x_admin_key: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    admin = is_admin(x_admin_key)
+    ids = [cid for cid in (body.channel_ids if body else []) if is_valid_channel_id(cid)]
+    if not admin:
+        if not ids:
+            raise HTTPException(status_code=400, detail="channel_ids is required.")
+        enforce(sync_ip_limiter, client_ip(request), "You're syncing too often. Please try again later.")
+        enforce(sync_global_limiter, "global", "The server is busy. Please try again later.")
+
+    if pipeline.is_syncing():
+        return {"status": "already_syncing", "message": "A sync is already running."}
+
+    if ids:
+        known = {c for (c,) in db.query(Channel.channel_id).filter(Channel.channel_id.in_(ids)).all()}
+        ids = [cid for cid in ids if cid in known]
+        if not ids:
+            raise HTTPException(status_code=404, detail="None of these channels are registered. Add them first.")
+        touch_channels(db, ids)
+
+    background_tasks.add_task(pipeline.process_all_channels, None, ids or None)
+    return {"status": "sync_started", "message": "Sync started."}
+
+
+@app.get("/api/sync/status")
+def get_sync_status():
+    return {"is_syncing": pipeline.is_syncing()}
+
+
+# ---------------------------------------------------------------------------
+# Admin endpoints (require X-Admin-Key)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/channels", response_model=list[ChannelResponse], dependencies=[Depends(require_admin)])
+def get_channels(db: Session = Depends(get_db)):
+    return db.query(Channel).order_by(Channel.name.asc()).all()
+
+
+@app.delete("/api/channels/{channel_id}", dependencies=[Depends(require_admin)])
 def delete_channel(channel_id: str, db: Session = Depends(get_db)):
     ch = db.query(Channel).filter(Channel.channel_id == channel_id).first()
     if not ch:
@@ -303,29 +426,20 @@ def delete_channel(channel_id: str, db: Session = Depends(get_db)):
     return {"status": "deleted", "channel_id": channel_id}
 
 
-@app.post("/api/sync")
-def trigger_sync(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    try:
-        import backend.pipeline as pipeline
-    except ModuleNotFoundError:
-        import pipeline
-
-    if getattr(pipeline, "IS_SYNCING", False):
-        return {"status": "already_syncing", "message": "Feed sync & summary pipeline is already running."}
-
-    background_tasks.add_task(process_all_channels)
-    return {"status": "sync_started", "message": "Background feed sync & summary pipeline initiated."}
+@app.get("/api/schedule", response_model=ScheduleSettings, dependencies=[Depends(require_admin)])
+def get_schedule():
+    return load_schedule_settings()
 
 
-@app.get("/api/sync/status")
-def get_sync_status():
-    try:
-        import backend.pipeline as pipeline
-    except ModuleNotFoundError:
-        import pipeline
-    return {"is_syncing": getattr(pipeline, "IS_SYNCING", False)}
+@app.post("/api/schedule", response_model=ScheduleSettings, dependencies=[Depends(require_admin)])
+def post_schedule(settings: ScheduleSettings):
+    save_schedule_settings(settings.model_dump())
+    if scheduler.running:
+        update_active_scheduler_job()
+    return settings
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("backend.app:app", host="0.0.0.0", port=8000, reload=True)
+
+    uvicorn.run("backend.app:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))

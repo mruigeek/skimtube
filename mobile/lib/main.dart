@@ -18,12 +18,15 @@ void main() {
 }
 
 class SkimTubeApp extends StatelessWidget {
-  const SkimTubeApp({Key? key}) : super(key: key);
+  const SkimTubeApp({super.key, this.providerFactory});
+
+  /// Overrides the app state (used by widget tests).
+  final AppProvider Function()? providerFactory;
 
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider(
-      create: (_) => AppProvider(),
+      create: (_) => providerFactory?.call() ?? AppProvider(),
       child: MaterialApp(
         title: 'SkimTube',
         debugShowCheckedModeBanner: false,
@@ -37,6 +40,7 @@ class SkimTubeApp extends StatelessWidget {
             surface: Color(0xFF141923),
           ),
           fontFamily: 'Roboto',
+          snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
         ),
         home: const InShortsFeedScreen(),
       ),

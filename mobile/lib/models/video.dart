@@ -13,7 +13,6 @@ class VideoModel {
   final String? labelLocal;
   final String? summaryApi;
   final String? summaryLocal;
-  final String? summaryFile;
 
   VideoModel({
     required this.id,
@@ -30,12 +29,20 @@ class VideoModel {
     this.labelLocal,
     this.summaryApi,
     this.summaryLocal,
-    this.summaryFile,
   });
+
+  String get fullSummary {
+    if (summaryApi != null && summaryApi!.isNotEmpty) return summaryApi!;
+    if (summaryLocal != null && summaryLocal!.isNotEmpty) return summaryLocal!;
+    return shortSummary;
+  }
+
+  bool get hasFullSummary =>
+      (summaryApi != null && summaryApi!.isNotEmpty) || (summaryLocal != null && summaryLocal!.isNotEmpty);
 
   factory VideoModel.fromJson(Map<String, dynamic> json) {
     return VideoModel(
-      id: json['id'] ?? 0,
+      id: (json['id'] as num?)?.toInt() ?? 0,
       videoId: json['video_id'] ?? '',
       channelId: json['channel_id'] ?? '',
       channelName: json['channel_name'] ?? 'YouTube Channel',
@@ -49,7 +56,23 @@ class VideoModel {
       labelLocal: json['label_local'],
       summaryApi: json['summary_api'],
       summaryLocal: json['summary_local'],
-      summaryFile: json['summary_file'],
     );
   }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'video_id': videoId,
+        'channel_id': channelId,
+        'channel_name': channelName,
+        'title': title,
+        'published_at': publishedAt,
+        'thumbnail_url': thumbnailUrl,
+        'short_summary': shortSummary,
+        'content_type': contentType,
+        'is_bookmarked': isBookmarked,
+        'label_api': labelApi,
+        'label_local': labelLocal,
+        'summary_api': summaryApi,
+        'summary_local': summaryLocal,
+      };
 }

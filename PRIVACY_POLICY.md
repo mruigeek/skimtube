@@ -1,46 +1,35 @@
-# Privacy Policy for SkimTube
+# SkimTube Privacy Policy
 
-**Last Updated: July 31, 2026**
+_Last updated: 30 November 2026_
 
-SkimTube ("the Application", "we", "us", or "our") is designed to provide high-quality video summaries and digests locally and privately. This Privacy Policy details our data governance practices, commitment to user privacy, and compliance with Google Play Store Developer Policies.
+SkimTube shows AI-written summaries of recent videos from YouTube channels you choose. It has no accounts, ads, analytics or tracking SDKs.
 
----
+## Data stored on your device
 
-## 1. Information Collection & Usage
+- The list of channels you follow.
+- Your bookmarks (a copy of each bookmarked summary, so it stays available offline).
+- The server address the app connects to.
 
-### A. Personal Data
-SkimTube **does not** collect, store, transmit, or monetize any personally identifiable information (PII) such as your name, email address, phone number, contacts, or location data.
+This data stays on your device and is deleted when you uninstall the app or clear its data.
 
-### B. Device Storage & Local Preferences
-The Application stores minimal user settings locally on your device via standard encryption-backed `SharedPreferences`. This includes:
-- Monitored channel lists and custom RSS configurations.
-- Saved bookmark references.
-- User-specified API server endpoint preferences.
+## Data sent to the SkimTube server
 
-This data remains strictly on your device and is never uploaded to any external analytics platform or third-party tracking server.
+- **Channel references** you add (an @handle, youtube.com link or channel ID), so the server can resolve them to a public channel ID.
+- **The channel IDs you follow**, when the app loads your feed or starts a sync.
+- **Your IP address**, as with any internet request. It is used in memory for rate limiting and may appear in the hosting provider's short-lived request logs. It is not linked to any profile.
 
----
+The server stores public channel IDs and names, and summaries of public videos. Summaries are deleted after 24 hours. It does not store which device follows which channel.
 
-## 2. Network Communications & Transcripts
+## Third parties
 
-SkimTube communicates securely with:
-1. **SkimTube API Backend Service**: To request and render video digests and RSS sync updates.
-2. **Public Video Metadata & Transcripts**: Processed via backend service for natural language summary generation.
+- **YouTube** — the server reads public RSS feeds, channel pages and captions. The app loads video thumbnails from YouTube's image servers and opens videos in the YouTube app or browser.
+- **Google Gemini** (when configured) — video transcripts are sent to generate summaries. No user data is included.
+- **Text-to-speech** — read-aloud uses your device's built-in speech engine.
 
-No user usage telemetry, analytics trackers, or advertising IDs (GAID) are integrated into SkimTube.
+## Children
 
----
+SkimTube is not directed at children under 13 and does not knowingly collect their data.
 
-## 3. Data Retention & Deletion
+## Contact
 
-Since all preferences and saved bookmarks are stored locally on your device:
-- You can clear all application data at any time via Android Application Settings -> **Clear Data / Clear Storage**.
-- Uninstalling SkimTube completely removes all locally stored preferences and data.
-
----
-
-## 4. Contact & Support
-
-If you have questions regarding this Privacy Policy or SkimTube data practices, please reach out to us at:
-- **Email**: privacy@skimtube.app
-- **Repository**: [SkimTube GitHub Project](https://github.com/mruigeek/skimtube)
+Questions: open an issue at https://github.com/mruigeek/skimtube/issues.
