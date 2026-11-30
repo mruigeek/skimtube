@@ -85,20 +85,41 @@ class Video(Base):
     content_type = Column(String(32), default="general", index=True)
     is_bookmarked = Column(Boolean, default=False, index=True)
     processed_at = Column(DateTime, default=utcnow)
+    # "pending" until a device sends captions (or asks for a description-based summary).
+    summary_status = Column(String(16), default="ready", index=True, nullable=False)
+    # Public RSS description, used as the summary source when captions aren't available.
+    description = Column(Text, nullable=True)
 
     channel_obj = relationship("Channel", back_populates="videos")
+
+
+class BlockedChannel(Base):
+    """Creators who asked to be excluded. Their channels can't be added and are never synced."""
+    __tablename__ = "blocked_channels"
+
+    id = Column(Integer, primary_key=True, index=True)
+    channel_id = Column(String(64), unique=True, index=True, nullable=False)
+    reason = Column(String(500), nullable=True)
+    created_at = Column(DateTime, default=utcnow)
 
 
 def _add_missing_columns():
     """Minimal forward-only migration for columns added after the first release."""
     inspector = inspect(ENGINE)
-    if "channels" not in inspector.get_table_names():
-        return
-    existing = {c["name"] for c in inspector.get_columns("channels")}
-    if "last_requested_at" not in existing:
+    tables = inspector.get_table_names()
+    if "channels" in tables:
+        existing = {c["name"] for c in inspector.get_columns("channels")}
+        if "last_requested_at" not in existing:
+            with ENGINE.begin() as conn:
+                conn.execute(text("ALTER TABLE channels ADD COLUMN last_requested_at TIMESTAMP"))
+                conn.execute(text("UPDATE channels SET last_requested_at = created_at"))
+    if "videos" in tables:
+        existing = {c["name"] for c in inspector.get_columns("videos")}
         with ENGINE.begin() as conn:
-            conn.execute(text("ALTER TABLE channels ADD COLUMN last_requested_at TIMESTAMP"))
-            conn.execute(text("UPDATE channels SET last_requested_at = created_at"))
+            if "summary_status" not in existing:
+                conn.execute(text("ALTER TABLE videos ADD COLUMN summary_status VARCHAR(16) NOT NULL DEFAULT 'ready'"))
+            if "description" not in existing:
+                conn.execute(text("ALTER TABLE videos ADD COLUMN description TEXT"))
 
 
 def init_db():

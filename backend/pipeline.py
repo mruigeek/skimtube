@@ -1,13 +1,9 @@
 from __future__ import annotations
 import calendar
 import datetime
-import glob
 import logging
 import os
 import re
-import subprocess
-import sys
-import tempfile
 import threading
 import time
 
@@ -17,10 +13,10 @@ from dotenv import load_dotenv
 from sqlalchemy.orm import Session
 
 try:
-    from backend.database import Video, Channel, SessionLocal, utcnow
+    from backend.database import BlockedChannel, Video, Channel, SessionLocal, utcnow
     from backend.security import is_valid_video_id
 except ModuleNotFoundError:
-    from database import Video, Channel, SessionLocal, utcnow
+    from database import BlockedChannel, Video, Channel, SessionLocal, utcnow
     from security import is_valid_video_id
 
 load_dotenv()
@@ -31,13 +27,11 @@ OLLAMA_API_URL = os.getenv('OLLAMA_API_URL', 'http://localhost:11434/api/generat
 OLLAMA_MODEL = os.getenv('OLLAMA_MODEL', 'gemma3:4b')
 GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
 
-TRANSCRIPTAPI_BASE = 'https://transcriptapi.com/api/v2'
-TRANSCRIPTAPI_KEY = os.getenv('TRANSCRIPTAPI_KEY', '')
-
 FEED_WINDOW_HOURS = int(os.getenv('FEED_WINDOW_HOURS', '24'))
 # Channels nobody has opened for this many days are skipped to save free-tier LLM quota.
 CHANNEL_IDLE_DAYS = int(os.getenv('CHANNEL_IDLE_DAYS', '7'))
-MAX_VIDEOS_PER_SYNC = int(os.getenv('MAX_VIDEOS_PER_SYNC', '40'))
+# Caps new videos recorded per sync. Summaries are created on demand, not during sync.
+MAX_VIDEOS_PER_SYNC = int(os.getenv('MAX_VIDEOS_PER_SYNC', '200'))
 
 _sync_lock = threading.Lock()
 IS_SYNCING = False
@@ -53,159 +47,6 @@ def llm_provider() -> str:
 
 def ollama_base_url() -> str:
     return OLLAMA_API_URL.replace('/api/generate', '')
-
-
-# ---------------------------------------------------------------------------
-# Transcript Fetching & Cleaning
-# ---------------------------------------------------------------------------
-
-def get_transcript_from_transcriptapi(video_id: str) -> str | None:
-    if not TRANSCRIPTAPI_KEY:
-        return None
-
-    url = f"{TRANSCRIPTAPI_BASE}/youtube/transcript"
-    headers = {"Authorization": f"Bearer {TRANSCRIPTAPI_KEY}"}
-    params = {
-        "video_url": video_id,
-        "format": "text",
-        "include_timestamp": "false",
-        "send_metadata": "false",
-    }
-
-    retryable = {408, 429, 503}
-    for attempt in range(3):
-        try:
-            resp = requests.get(url, headers=headers, params=params, timeout=60)
-            if resp.status_code == 200:
-                data = resp.json()
-                text = data.get("transcript", "")
-                if isinstance(text, str) and text.strip():
-                    return text.strip()
-                return None
-
-            if resp.status_code in retryable:
-                time.sleep(int(resp.headers.get("Retry-After", 2 ** attempt)))
-                continue
-
-            return None
-        except requests.exceptions.RequestException:
-            if attempt < 2:
-                time.sleep(2 ** attempt)
-
-    return None
-
-
-def merge_overlap(accumulated_words: list[str], next_line: str) -> None:
-    next_clean = next_line.strip()
-    words2 = next_clean.split()
-    if not words2:
-        return
-        
-    max_overlap = min(len(accumulated_words), len(words2))
-    
-    for i in range(max_overlap, 0, -1):
-        match = True
-        for idx in range(i):
-            w1 = accumulated_words[-i + idx].lower().strip(".,?!;:-_\"'()[]{}")
-            w2 = words2[idx].lower().strip(".,?!;:-_\"'()[]{}")
-            if w1 != w2:
-                match = False
-                break
-        if match:
-            accumulated_words.extend(words2[i:])
-            return
-            
-    accumulated_words.extend(words2)
-
-
-def clean_vtt_text(vtt_content: str) -> str:
-    raw_lines = []
-    for line in vtt_content.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if (stripped.startswith('WEBVTT') or stripped.startswith('Kind:') or
-                stripped.startswith('Language:') or stripped.startswith('Style:') or
-                '-->' in stripped or stripped.isdigit()):
-            continue
-        clean_line = re.sub(r'<[^>]+>', '', stripped).strip()
-        if clean_line:
-            raw_lines.append(clean_line)
-
-    if not raw_lines:
-        return ""
-
-    accumulated_words = []
-    for line in raw_lines:
-        merge_overlap(accumulated_words, line)
-
-    return ' '.join(accumulated_words)
-
-
-def get_transcript_from_youtube_api(video_id: str) -> str | None:
-    """Fetch transcript using youtube-transcript-api, iterating across all available languages."""
-    try:
-        from youtube_transcript_api import YouTubeTranscriptApi
-        api = YouTubeTranscriptApi()
-        
-        # 1. Try iterating list of available transcripts (manual & auto-generated)
-        try:
-            tl = api.list(video_id)
-            for t in tl:
-                fetched = t.fetch()
-                text = " ".join([item.text if hasattr(item, 'text') else item.get('text', '') for item in fetched])
-                if text.strip():
-                    return text.strip()
-        except Exception:
-            pass
-
-        # 2. Direct fetch with explicit fallback language codes
-        try:
-            transcript_obj = api.fetch(video_id, languages=['en', 'ta', 'hi', 'te', 'es', 'fr', 'de', 'auto'])
-            text = " ".join([item.text if hasattr(item, 'text') else item.get('text', '') for item in transcript_obj])
-            if text.strip():
-                return text.strip()
-        except Exception:
-            pass
-            
-    except Exception as e:
-        logger.info("youtube_transcript_api failed for %s: %s", video_id, e)
-    return None
-
-
-def get_transcript_from_ytdlp_subtitles(video_id: str) -> str | None:
-    if not is_valid_video_id(video_id):
-        return None
-    video_url = f"https://www.youtube.com/watch?v={video_id}"
-    with tempfile.TemporaryDirectory(prefix="skimtube-subs-") as downloads_dir:
-        command = [
-            sys.executable, "-m", "yt_dlp",
-            "--write-auto-subs", "--write-subs",
-            "--sub-langs", "en.*,en,all,-live_chat",
-            "--skip-download", "--sub-format", "vtt",
-            "-o", os.path.join(downloads_dir, "%(id)s.%(ext)s"),
-            "--", video_url,
-        ]
-        try:
-            subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=120)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass
-
-        vtt_files = sorted(glob.glob(os.path.join(downloads_dir, f"{video_id}*.vtt")))
-        if not vtt_files:
-            return None
-        english = [f for f in vtt_files if ".en" in os.path.basename(f)]
-        with open((english or vtt_files)[0], 'r', encoding='utf-8') as f:
-            vtt_content = f.read()
-
-    return clean_vtt_text(vtt_content) or None
-
-
-def get_transcript_local_fallback(video_id: str) -> str | None:
-    transcript = get_transcript_from_youtube_api(video_id)
-    if transcript:
-        return transcript
-    return get_transcript_from_ytdlp_subtitles(video_id)
 
 
 # ---------------------------------------------------------------------------
@@ -441,9 +282,8 @@ Guidance: {guidance}
 
 STRICT OUTPUT & STYLE RULES:
 1. Output ONLY the markdown sections: `## TL;DR` and `## Key Takeaways`.
-2. Do NOT include a "Detailed Breakdown" section (the source text is too short).
-3. Do NOT repeat the title or stretch the text. State only the facts available in 1-2 bullet points.
-4. ABSOLUTELY ZERO FILLER.
+2. Do NOT repeat the title or stretch the text. State only the facts available in 1-2 bullet points.
+3. ABSOLUTELY ZERO FILLER.
 
 ## TL;DR
 [1 sentence high-level, punchy summary of the video]
@@ -466,13 +306,12 @@ Category: {content_type}
 Guidance: {guidance}
 
 STRICT OUTPUT & STYLE RULES:
-1. Output ONLY the markdown sections: `## TL;DR`, `## Key Takeaways` and `## Detailed Breakdown`.
+1. Output ONLY the markdown sections: `## TL;DR` and `## Key Takeaways`. Never reproduce the transcript or long quotes.
 2. Keep the output short and concise. Do not stretch or repeat information.
 3. ABSOLUTELY ZERO META-ATTRIBUTION OR FILLER WORDS. Never write phrases like "The speaker begins by", "The speaker states that", "The video discusses". State every fact directly.
    - BAD: "The speaker begins by stating that Bajaj Auto experienced a 42% increase in net profit."
    - GOOD: "Bajaj Auto experienced a 42% increase in net profit in recent financial results."
 4. Every bullet in "Key Takeaways" MUST carry a concrete fact, name, number, metric, tool, or decision.
-5. "Detailed Breakdown" must contain exactly 1-2 concise paragraphs of direct, objective analysis detailing the key topics discussed.
 
 ## TL;DR
 [1-2 sentence high-level, punchy summary of the video]
@@ -480,8 +319,6 @@ STRICT OUTPUT & STYLE RULES:
 ## Key Takeaways
 - [2–4 rich, direct bullet points with concrete numbers, data, or technical facts]
 
-## Detailed Breakdown
-[1–2 paragraphs of direct, objective analysis detailing the key topics discussed]
 
 Transcript:
 {transcript}
@@ -498,12 +335,11 @@ Category: {content_type}
 Guidance: {guidance}
 
 STRICT OUTPUT & STYLE RULES:
-1. Output ONLY the markdown sections: `## TL;DR`, `## Key Takeaways` and `## Detailed Breakdown`.
+1. Output ONLY the markdown sections: `## TL;DR` and `## Key Takeaways`. Never reproduce the transcript or long quotes.
 2. ABSOLUTELY ZERO META-ATTRIBUTION OR FILLER WORDS. Never write phrases like "The speaker begins by", "The speaker states that", "The video discusses". State every fact directly.
    - BAD: "The speaker begins by stating that Bajaj Auto experienced a 42% increase in net profit."
    - GOOD: "Bajaj Auto experienced a 42% increase in net profit in recent financial results."
 3. Every bullet in "Key Takeaways" MUST carry a concrete fact, name, number, metric, tool, or decision.
-4. "Detailed Breakdown" must contain 3-5 structured paragraphs detailing the key topics and argument flow.
 
 ## TL;DR
 [1-2 sentence high-level, punchy summary of the video]
@@ -511,8 +347,6 @@ STRICT OUTPUT & STYLE RULES:
 ## Key Takeaways
 - [3–7 rich, direct bullet points with concrete numbers, data, or technical facts]
 
-## Detailed Breakdown
-[3–5 paragraphs of direct, objective analysis detailing the key topics discussed]
 
 Transcript:
 {transcript}
@@ -531,12 +365,11 @@ Category: {content_type}
 Guidance: {guidance}
 
 STRICT OUTPUT & STYLE RULES:
-1. Output ONLY the markdown sections: `## TL;DR`, `## Key Takeaways` and `## Detailed Breakdown`.
+1. Output ONLY the markdown sections: `## TL;DR` and `## Key Takeaways`. Never reproduce the transcript or long quotes.
 2. ABSOLUTELY ZERO META-ATTRIBUTION OR FILLER WORDS. Never write phrases like "The speaker begins by", "The speaker states that", "The video discusses". State every fact directly.
    - BAD: "The speaker begins by stating that Bajaj Auto experienced a 42% increase in net profit."
    - GOOD: "Bajaj Auto experienced a 42% increase in net profit in recent financial results."
 3. Every bullet in "Key Takeaways" MUST carry a concrete fact, name, number, metric, tool, or decision.
-4. "Detailed Breakdown" must contain 3-5 structured paragraphs detailing the key topics and argument flow.
 
 ## TL;DR
 [1-2 sentence high-level, punchy summary of the video]
@@ -544,8 +377,6 @@ STRICT OUTPUT & STYLE RULES:
 ## Key Takeaways
 - [3–7 rich, direct bullet points with concrete numbers, data, or technical facts]
 
-## Detailed Breakdown
-[3–5 paragraphs of direct, objective analysis detailing the key topics discussed]
 
 Raw Segment Takeaways:
 {dense_takeaways}
@@ -587,34 +418,27 @@ def llm_available() -> bool:
         return False
 
 
-def process_video(db: Session, ch: Channel, entry) -> bool:
+MAX_TRANSCRIPT_CHARS = 200_000
+MIN_TRANSCRIPT_CHARS = 200
+MAX_DESCRIPTION_CHARS = 5000
+
+
+def clean_transcript(text: str | None) -> str | None:
+    """Normalize device-supplied caption text; too-short text is treated as missing."""
+    cleaned = " ".join((text or "").split())[:MAX_TRANSCRIPT_CHARS]
+    return cleaned if len(cleaned) >= MIN_TRANSCRIPT_CHARS else None
+
+
+def record_video(db: Session, ch: Channel, entry) -> bool:
+    """Store a new RSS entry as a pending video. Summaries are created later from captions the
+    viewer's device fetches (or from the public description), so the server never scrapes YouTube."""
     video_id = getattr(entry, 'yt_videoid', '')
     title = (getattr(entry, 'title', '') or '').strip()
     if not is_valid_video_id(video_id) or not title:
         return False
-
     published_dt = parse_entry_published(entry)
     if not published_dt:
         return False
-
-    logger.info("Processing new video: %s (%s)", title, video_id)
-    transcript_api = get_transcript_from_transcriptapi(video_id)
-    transcript_local = None if transcript_api else get_transcript_local_fallback(video_id)
-    main_transcript = transcript_api or transcript_local
-    label = "TranscriptAPI" if transcript_api else ("Captions" if transcript_local else "Description")
-
-    if not main_transcript:
-        main_transcript = getattr(entry, 'summary', '') or ''
-    if not main_transcript.strip():
-        logger.info("Skipping %s: no transcript or description", video_id)
-        return False
-
-    short_summary = generate_short_inshorts_summary(main_transcript, title, ch.name)
-    if not short_summary:
-        # Leave the video unprocessed so the next sync retries it instead of storing an error string.
-        logger.warning("Skipping %s: LLM did not return a summary", video_id)
-        return False
-    full_digest = generate_full_digest(main_transcript, title, ch.name)
 
     db.add(Video(
         video_id=video_id,
@@ -623,11 +447,9 @@ def process_video(db: Session, ch: Channel, entry) -> bool:
         title=title[:500],
         published_at=published_dt.replace(tzinfo=None),
         thumbnail_url=f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-        short_summary=short_summary,
-        summary_api=full_digest,
-        summary_local=full_digest,
-        label_api=label,
-        label_local=label,
+        short_summary="",
+        summary_status="pending",
+        description=(getattr(entry, 'summary', '') or '').strip()[:MAX_DESCRIPTION_CHARS] or None,
         content_type=detect_content_type(ch.name, title),
         processed_at=utcnow(),
     ))
@@ -635,8 +457,32 @@ def process_video(db: Session, ch: Channel, entry) -> bool:
     return True
 
 
+def summarize_video(db: Session, video: Video, transcript: str | None) -> bool:
+    """Summarize from device-supplied captions, falling back to the RSS description.
+    The transcript is only held in memory for the LLM call and is never stored."""
+    source = transcript or video.description or ""
+    if not source.strip():
+        source = video.title
+    label = "Captions" if transcript else "Description"
+
+    short_summary = generate_short_inshorts_summary(source, video.title, video.channel_name)
+    if not short_summary:
+        return False
+    full_digest = generate_full_digest(source, video.title, video.channel_name)
+
+    video.short_summary = short_summary
+    video.summary_api = full_digest
+    video.summary_local = full_digest
+    video.label_api = label
+    video.label_local = label
+    video.summary_status = "ready"
+    video.processed_at = utcnow()
+    db.commit()
+    return True
+
+
 def process_all_channels(db: Session | None = None, channel_ids: list[str] | None = None) -> dict:
-    """Sync recent videos for the given channels (or every recently-requested channel)."""
+    """Record recent RSS videos for the given channels (or every recently-requested channel)."""
     global IS_SYNCING
     if not _sync_lock.acquire(blocking=False):
         return {"processed": 0, "status": "already_syncing"}
@@ -645,13 +491,10 @@ def process_all_channels(db: Session | None = None, channel_ids: list[str] | Non
     db = db or SessionLocal()
 
     try:
-        if not llm_available():
-            logger.error("No LLM available: set GEMINI_API_KEY or run Ollama at %s", ollama_base_url())
-            return {"processed": 0, "status": "llm_offline"}
-
         cleanup_old_summaries(db)
 
-        query = db.query(Channel)
+        blocked = db.query(BlockedChannel.channel_id)
+        query = db.query(Channel).filter(~Channel.channel_id.in_(blocked))
         if channel_ids:
             query = query.filter(Channel.channel_id.in_(channel_ids))
         else:
@@ -677,7 +520,7 @@ def process_all_channels(db: Session | None = None, channel_ids: list[str] | Non
                 if db.query(Video.id).filter(Video.video_id == video_id).first():
                     continue
                 try:
-                    if process_video(db, ch, entry):
+                    if record_video(db, ch, entry):
                         processed += 1
                 except Exception as e:
                     db.rollback()

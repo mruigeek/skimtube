@@ -3,18 +3,47 @@ import time
 from backend import pipeline
 
 
-def test_clean_vtt_removes_rolling_duplicates():
-    vtt = """WEBVTT
-Kind: captions
-Language: en
+def test_clean_transcript_normalizes_and_bounds():
+    assert pipeline.clean_transcript(None) is None
+    assert pipeline.clean_transcript("too short") is None
+    text = "word  \n " * 100
+    assert pipeline.clean_transcript(text) == " ".join(["word"] * 100)
+    assert len(pipeline.clean_transcript("x" * 300_000)) == pipeline.MAX_TRANSCRIPT_CHARS
 
-00:00:00.000 --> 00:00:02.000
-hello world this is
 
-00:00:02.000 --> 00:00:04.000
-this is <c>a test</c>
-"""
-    assert pipeline.clean_vtt_text(vtt) == "hello world this is a test"
+def test_sync_records_pending_videos_without_fetching_transcripts(monkeypatch):
+    import datetime
+    from backend.database import BlockedChannel, Channel, SessionLocal, Video, init_db
+
+    init_db()
+    db = SessionLocal()
+    db.query(Video).delete()
+    db.query(Channel).delete()
+    db.query(BlockedChannel).delete()
+    db.add_all([Channel(channel_id="UC" + "P" * 22, name="P"), Channel(channel_id="UC" + "Q" * 22, name="Q"),
+                BlockedChannel(channel_id="UC" + "Q" * 22)])
+    db.commit()
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    class Entry:
+        yt_videoid = "ppppppppppp"
+        title = "New upload"
+        summary = "Public description"
+        published_parsed = now.timetuple()
+
+    class Feed:
+        entries = [Entry()]
+
+    fetched = []
+    monkeypatch.setattr(pipeline.feedparser, "parse", lambda url: fetched.append(url) or Feed())
+    monkeypatch.setattr(pipeline, "llm_available", lambda: False)
+    assert pipeline.process_all_channels(db) == {"processed": 1, "status": "success"}
+    assert len(fetched) == 1 and "UC" + "P" * 22 in fetched[0]
+    video = db.query(Video).one()
+    assert video.summary_status == "pending" and video.description == "Public description"
+    assert video.short_summary == ""
+    db.close()
 
 
 def test_parse_entry_published_treats_struct_as_utc(monkeypatch):
