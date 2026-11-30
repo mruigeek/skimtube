@@ -154,3 +154,13 @@ def require_admin(x_admin_key: Optional[str] = Header(default=None)):
 def is_admin(x_admin_key: Optional[str]) -> bool:
     expected = os.getenv("ADMIN_API_KEY", "")
     return bool(expected and x_admin_key and hmac.compare_digest(x_admin_key.encode(), expected.encode()))
+
+
+def require_app_key(request: Request, x_app_key: Optional[str] = Header(default=None),
+                    x_admin_key: Optional[str] = Header(default=None)):
+    """When APP_ACCESS_KEY is set, the API is private: every call except /api/health needs the key."""
+    expected = os.getenv("APP_ACCESS_KEY", "")
+    if not expected or request.url.path == "/api/health" or is_admin(x_admin_key):
+        return
+    if not x_app_key or not hmac.compare_digest(x_app_key.encode(), expected.encode()):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="This SkimTube server is private.")

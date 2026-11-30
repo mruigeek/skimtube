@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skimtube/models/channel.dart';
 import 'package:skimtube/models/video.dart';
 import 'package:skimtube/services/api_service.dart';
+import 'package:skimtube/services/caption_service.dart';
 
 const channelId = 'UCBJycsmduvYEL83R_U4JriQ';
 
@@ -90,5 +91,46 @@ void main() {
     expect(saved.single.summaryApi, 'full');
     expect(saved.single.isBookmarked, true);
   });
-}
 
+  test('summarizeVideo posts captions and treats 409 as already in progress', () async {
+    SharedPreferences.setMockInitialValues({});
+    final bodies = <String>[];
+    var status = 409;
+    final api = ApiService(client: MockClient((req) async {
+      bodies.add(req.body);
+      return status == 409
+          ? http.Response('{"detail":"busy"}', 409)
+          : http.Response(jsonEncode({'video_id': 'ppppppppppp', 'summary_status': 'ready', 'short_summary': 'S'}), 200);
+    }));
+    expect(await api.summarizeVideo('ppppppppppp', transcript: 'words'), isNull);
+    status = 200;
+    final video = await api.summarizeVideo('ppppppppppp');
+    expect(video!.isPending, isFalse);
+    expect(jsonDecode(bodies.first)['transcript'], 'words');
+    expect(jsonDecode(bodies.last), isEmpty);
+  });
+
+  test('the private access key is sent with every request', () async {
+    SharedPreferences.setMockInitialValues({});
+    final keys = <String?>[];
+    final api = ApiService(
+        appKey: 'secret',
+        client: MockClient((req) async {
+          keys.add(req.headers['X-App-Key']);
+          return http.Response('{"status":"online"}', 200);
+        }));
+    await api.checkHealth();
+    await api.summarizeVideo('ppppppppppp').catchError((_) => null);
+    expect(keys, ['secret', 'secret']);
+  });
+
+  test('captions get a [m:ss] marker about every 30 seconds', () {
+    final text = withTimestamps([
+      (Duration.zero, 'Hello'),
+      (const Duration(seconds: 10), 'world'),
+      (const Duration(seconds: 31), 'next'),
+      (const Duration(hours: 1, minutes: 2, seconds: 5), 'late'),
+    ]);
+    expect(text, '[0:00] Hello world [0:31] next [1:02:05] late');
+  });
+}

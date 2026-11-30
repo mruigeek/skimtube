@@ -6,10 +6,11 @@ import logging
 import os
 import re
 import sys
+import threading
 from contextlib import asynccontextmanager
 from html import unescape
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import feedparser
 import requests
@@ -23,17 +24,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
     from backend import pipeline
-    from backend.database import Channel, Video, get_db, init_db, utcnow
+    from backend.database import BlockedChannel, Channel, Video, get_db, init_db, utcnow
     from backend.security import (
         YOUTUBE_HOSTS, RateLimiter, client_ip, enforce, is_admin, is_valid_channel_id,
-        is_valid_video_id, normalize_channel_input, require_admin,
+        is_valid_video_id, normalize_channel_input, require_admin, require_app_key,
     )
 except ModuleNotFoundError:
     import pipeline
-    from database import Channel, Video, get_db, init_db, utcnow
+    from database import BlockedChannel, Channel, Video, get_db, init_db, utcnow
     from security import (
         YOUTUBE_HOSTS, RateLimiter, client_ip, enforce, is_admin, is_valid_channel_id,
-        is_valid_video_id, normalize_channel_input, require_admin,
+        is_valid_video_id, normalize_channel_input, require_admin, require_app_key,
     )
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -48,6 +49,11 @@ channel_add_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_CHANNEL_ADDS",
 sync_ip_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_SYNCS", "6")), window_seconds=3600)
 sync_global_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_SYNCS_GLOBAL", "30")), window_seconds=3600)
 read_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_READS", "300")), window_seconds=60)
+summary_ip_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_SUMMARIES", "60")), window_seconds=3600)
+summary_global_limiter = RateLimiter(limit=int(os.getenv("RATE_LIMIT_SUMMARIES_GLOBAL", "300")), window_seconds=3600)
+
+_summarizing: set[str] = set()
+_summarizing_lock = threading.Lock()
 
 scheduler = BackgroundScheduler(timezone="UTC")
 
@@ -101,6 +107,7 @@ app = FastAPI(
     description="Serves byte-sized YouTube video summaries to the SkimTube mobile app.",
     version="1.1.0",
     lifespan=lifespan,
+    dependencies=[Depends(require_app_key)],
     docs_url="/docs" if os.getenv("ENABLE_DOCS", "true").lower() == "true" else None,
     redoc_url=None,
 )
@@ -111,7 +118,7 @@ app.add_middleware(
     allow_origins=_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Admin-Key"],
+    allow_headers=["Content-Type", "X-Admin-Key", "X-App-Key"],
 )
 
 
@@ -168,6 +175,7 @@ class VideoFeedResponse(BaseModel):
     content_type: str
     label_api: Optional[str] = None
     label_local: Optional[str] = None
+    summary_status: str = "ready"
 
     @field_serializer("published_at")
     def _ser_published(self, v: datetime.datetime) -> str:
@@ -183,6 +191,18 @@ class ScheduleSettings(BaseModel):
     enabled: bool
     hour: int = Field(ge=0, le=23)
     minute: int = Field(ge=0, le=59)
+
+
+class SummaryRequest(BaseModel):
+    transcript: Optional[str] = Field(
+        default=None, max_length=pipeline.MAX_TRANSCRIPT_CHARS * 2,
+        description="Caption text fetched by the viewer's device. Omit to summarize the public description.",
+    )
+
+
+class BlockRequest(BaseModel):
+    channel_id: str = Field(min_length=1, max_length=300)
+    reason: Optional[str] = Field(default=None, max_length=500)
 
 
 class SyncRequest(BaseModel):
@@ -218,6 +238,12 @@ def touch_channels(db: Session, channel_ids: list[str]):
     db.commit()
 
 
+def is_blocked(db: Session, channel_id: str) -> bool:
+    return db.query(BlockedChannel.id).filter(BlockedChannel.channel_id == channel_id).first() is not None
+
+
+CREATOR_OPTED_OUT = "This creator has asked not to be included in SkimTube."
+
 _YT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
     "Accept-Language": "en-US,en;q=0.9",
@@ -251,6 +277,11 @@ def resolve_channel_id(input_str: str) -> Optional[str]:
         return None
     if is_valid_channel_id(target):
         return target
+    api_key = os.getenv("YOUTUBE_API_KEY", "")
+    path = unquote(urlparse(target).path).strip("/")
+    # The Data API has exact lookups for handles and usernames only; legacy /c/ URLs use the page.
+    if api_key and path.startswith(("@", "user/")):
+        return _resolve_with_data_api(path, api_key)
     try:
         html = _fetch_youtube_page(target)
     except requests.exceptions.RequestException:
@@ -262,6 +293,24 @@ def resolve_channel_id(input_str: str) -> Optional[str]:
         if match:
             return match.group(1)
     return None
+
+
+def _resolve_with_data_api(path: str, api_key: str) -> Optional[str]:
+    """Resolve an @handle or user/<name> path with the official YouTube Data API (1 quota unit)."""
+    if path.startswith("@"):
+        params = {"part": "id", "forHandle": path}
+    else:
+        params = {"part": "id", "forUsername": path.split("/", 1)[1]}
+    try:
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/channels",
+            params=params, headers={"x-goog-api-key": api_key}, timeout=10,
+        )
+        items = resp.json().get("items") or [] if resp.status_code == 200 else []
+    except (requests.exceptions.RequestException, ValueError):
+        return None
+    cid = items[0].get("id") if items else None
+    return cid if cid and is_valid_channel_id(cid) else None
 
 
 def fetch_channel_title(channel_id: str) -> Optional[str]:
@@ -291,6 +340,7 @@ def check_health():
         "llm_provider": provider,
         "llm_connected": pipeline.llm_available(),
         "is_syncing": pipeline.is_syncing(),
+        "contact_email": os.getenv("CONTACT_EMAIL", "") or None,
     }
 
 
@@ -313,7 +363,7 @@ def get_videos(
         if not ids:
             return []
 
-    query = db.query(Video)
+    query = db.query(Video).filter(~Video.channel_id.in_(db.query(BlockedChannel.channel_id)))
     if ids:
         query = query.filter(Video.channel_id.in_(ids))
         touch_channels(db, ids)
@@ -338,8 +388,51 @@ def get_video_detail(video_id: str, request: Request, db: Session = Depends(get_
     if not is_valid_video_id(video_id):
         raise HTTPException(status_code=404, detail="Video not found")
     video = db.query(Video).filter(Video.video_id == video_id).first()
-    if not video:
+    if not video or is_blocked(db, video.channel_id):
         raise HTTPException(status_code=404, detail="Video not found")
+    return video
+
+
+@app.post("/api/videos/{video_id}/summary", response_model=VideoDetailResponse)
+def summarize_video(video_id: str, body: SummaryRequest, request: Request, db: Session = Depends(get_db)):
+    """Summarize a pending video from captions the viewer's device fetched from YouTube.
+
+    Without a transcript the public RSS description is used. Captions may upgrade a
+    description-based summary once. Transcripts are never stored or logged."""
+    if not is_valid_video_id(video_id):
+        raise HTTPException(status_code=404, detail="Video not found")
+    video = db.query(Video).filter(Video.video_id == video_id).first()
+    if not video or is_blocked(db, video.channel_id):
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    transcript = pipeline.clean_transcript(body.transcript)
+    upgrade = transcript is not None and video.label_api == "Description"
+    if video.summary_status == "ready" and not upgrade:
+        return video
+
+    ip = client_ip(request)
+    enforce(summary_ip_limiter, ip, "You're summarizing too often. Please try again later.")
+    if not summary_global_limiter.would_allow("global"):
+        raise HTTPException(status_code=429, detail="The server is busy. Please try again later.",
+                            headers={"Retry-After": str(summary_global_limiter.window)})
+    with _summarizing_lock:
+        if video_id in _summarizing:
+            raise HTTPException(status_code=409, detail="This video is already being summarized.")
+        _summarizing.add(video_id)
+    try:
+        # Another request may have finished between the readiness check and claiming the video.
+        db.refresh(video)
+        if video.summary_status == "ready" and not (transcript and video.label_api == "Description"):
+            return video
+        if not pipeline.llm_available():
+            raise HTTPException(status_code=503, detail="Summaries are temporarily unavailable.")
+        enforce(summary_global_limiter, "global", "The server is busy. Please try again later.")
+        if not pipeline.summarize_video(db, video, transcript):
+            raise HTTPException(status_code=502, detail="Couldn't summarize this video right now.")
+    finally:
+        with _summarizing_lock:
+            _summarizing.discard(video_id)
+    db.refresh(video)
     return video
 
 
@@ -353,6 +446,8 @@ def add_channel(channel: ChannelCreate, request: Request, db: Session = Depends(
     if not resolved_id:
         raise HTTPException(status_code=404, detail="We couldn't find that YouTube channel. Check the handle or URL.")
 
+    if is_blocked(db, resolved_id):
+        raise HTTPException(status_code=403, detail=CREATOR_OPTED_OUT)
     existing = db.query(Channel).filter(Channel.channel_id == resolved_id).first()
     if existing:
         touch_channels(db, [resolved_id])
@@ -401,8 +496,9 @@ def register_known_ids(db: Session, ids: list[str], ip: Optional[str] = None) ->
     """Return the IDs the server knows, re-registering valid IDs a device already follows
     (e.g. after the database was reset or migrated). Public callers spend channel-add quota."""
     known = {c for (c,) in db.query(Channel.channel_id).filter(Channel.channel_id.in_(ids)).all()}
+    blocked = {c for (c,) in db.query(BlockedChannel.channel_id).filter(BlockedChannel.channel_id.in_(ids)).all()}
     keep = frozenset(ids)
-    for cid in [c for c in ids if c not in known][:MAX_AUTO_REGISTER_PER_SYNC]:
+    for cid in [c for c in ids if c not in known and c not in blocked][:MAX_AUTO_REGISTER_PER_SYNC]:
         if ip is not None and not channel_add_limiter.allow(ip):
             break
         name = fetch_channel_title(cid)
@@ -472,6 +568,35 @@ def delete_channel(channel_id: str, db: Session = Depends(get_db)):
     db.delete(ch)
     db.commit()
     return {"status": "deleted", "channel_id": channel_id}
+
+
+@app.get("/api/admin/blocked-channels", dependencies=[Depends(require_admin)])
+def list_blocked_channels(db: Session = Depends(get_db)):
+    rows = db.query(BlockedChannel).order_by(BlockedChannel.created_at.desc()).all()
+    return [{"channel_id": b.channel_id, "reason": b.reason, "created_at": _as_utc(b.created_at)} for b in rows]
+
+
+@app.post("/api/admin/blocked-channels", dependencies=[Depends(require_admin)])
+def block_channel(body: BlockRequest, db: Session = Depends(get_db)):
+    """Honor a creator opt-out or takedown: delete their summaries and refuse the channel from now on."""
+    cid = resolve_channel_id(body.channel_id)
+    if not cid:
+        raise HTTPException(status_code=404, detail="Channel not found")
+    db.query(Video).filter(Video.channel_id == cid).delete(synchronize_session=False)
+    db.query(Channel).filter(Channel.channel_id == cid).delete(synchronize_session=False)
+    if not is_blocked(db, cid):
+        db.add(BlockedChannel(channel_id=cid, reason=body.reason))
+    db.commit()
+    return {"status": "blocked", "channel_id": cid}
+
+
+@app.delete("/api/admin/blocked-channels/{channel_id}", dependencies=[Depends(require_admin)])
+def unblock_channel(channel_id: str, db: Session = Depends(get_db)):
+    deleted = db.query(BlockedChannel).filter(BlockedChannel.channel_id == channel_id).delete()
+    db.commit()
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Channel is not blocked")
+    return {"status": "unblocked", "channel_id": channel_id}
 
 
 @app.get("/api/schedule", response_model=ScheduleSettings, dependencies=[Depends(require_admin)])
