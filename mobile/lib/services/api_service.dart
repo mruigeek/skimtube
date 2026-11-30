@@ -19,8 +19,23 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
+/// Adds the private server's access key (`--dart-define=APP_ACCESS_KEY=...`) to every request.
+class _AppKeyClient extends http.BaseClient {
+  _AppKeyClient(this._inner, this._key);
+
+  final http.Client _inner;
+  final String _key;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    if (_key.isNotEmpty) request.headers['X-App-Key'] = _key;
+    return _inner.send(request);
+  }
+}
+
 class ApiService {
-  ApiService({http.Client? client}) : _client = client ?? http.Client();
+  ApiService({http.Client? client, String appKey = const String.fromEnvironment('APP_ACCESS_KEY')})
+      : _client = _AppKeyClient(client ?? http.Client(), appKey);
 
   final http.Client _client;
 

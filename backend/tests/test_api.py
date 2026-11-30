@@ -229,7 +229,7 @@ def fake_llm(monkeypatch):
     calls = []
     monkeypatch.setattr(pipeline, "llm_available", lambda: True)
     monkeypatch.setattr(pipeline, "generate_short_inshorts_summary", lambda src, t, c: calls.append(src) or f"short:{src[:12]}")
-    monkeypatch.setattr(pipeline, "generate_full_digest", lambda src, t, c: "## TL;DR\nok")
+    monkeypatch.setattr(pipeline, "generate_full_digest", lambda src, t, c, vid=None: "## TL;DR\nok")
     return calls
 
 
@@ -370,3 +370,13 @@ def test_late_description_request_does_not_overwrite_caption_summary(client, fak
     monkeypatch.setattr(OrmSession, "refresh", finish_with_captions_first)
     body = client.post("/api/videos/ppppppppppp/summary", json={}).json()
     assert body["label_api"] == "Captions" and fake_llm == []
+
+
+def test_private_mode_requires_the_app_key(client, monkeypatch):
+    monkeypatch.setenv("APP_ACCESS_KEY", "app-secret")
+    assert client.get("/api/health").status_code == 200
+    denied = client.get("/api/videos", params={"channel_ids": CH_A})
+    assert denied.status_code == 401 and denied.json()["detail"] == "This SkimTube server is private."
+    assert client.get("/api/videos", params={"channel_ids": CH_A}, headers={"X-App-Key": "wrong"}).status_code == 401
+    assert client.get("/api/videos", params={"channel_ids": CH_A}, headers={"X-App-Key": "app-secret"}).status_code == 200
+    assert client.get("/api/channels", headers=ADMIN).status_code == 200

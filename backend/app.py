@@ -27,14 +27,14 @@ try:
     from backend.database import BlockedChannel, Channel, Video, get_db, init_db, utcnow
     from backend.security import (
         YOUTUBE_HOSTS, RateLimiter, client_ip, enforce, is_admin, is_valid_channel_id,
-        is_valid_video_id, normalize_channel_input, require_admin,
+        is_valid_video_id, normalize_channel_input, require_admin, require_app_key,
     )
 except ModuleNotFoundError:
     import pipeline
     from database import BlockedChannel, Channel, Video, get_db, init_db, utcnow
     from security import (
         YOUTUBE_HOSTS, RateLimiter, client_ip, enforce, is_admin, is_valid_channel_id,
-        is_valid_video_id, normalize_channel_input, require_admin,
+        is_valid_video_id, normalize_channel_input, require_admin, require_app_key,
     )
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -107,6 +107,7 @@ app = FastAPI(
     description="Serves byte-sized YouTube video summaries to the SkimTube mobile app.",
     version="1.1.0",
     lifespan=lifespan,
+    dependencies=[Depends(require_app_key)],
     docs_url="/docs" if os.getenv("ENABLE_DOCS", "true").lower() == "true" else None,
     redoc_url=None,
 )
@@ -117,7 +118,7 @@ app.add_middleware(
     allow_origins=_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Admin-Key"],
+    allow_headers=["Content-Type", "X-Admin-Key", "X-App-Key"],
 )
 
 

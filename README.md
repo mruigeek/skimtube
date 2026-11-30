@@ -39,7 +39,8 @@ With no `DATABASE_URL` the backend uses SQLite at `backend/summarizer.db`. With 
 |---|---|---|
 | `DATABASE_URL` | SQLite file | Postgres URL for durable hosting (e.g. Supabase free tier). |
 | `ADMIN_API_KEY` | unset (admin API disabled) | Required in the `X-Admin-Key` header for admin endpoints. |
-| `GEMINI_API_KEY` / `GEMINI_MODEL` | unset / `gemini-2.5-flash` | Use Gemini for summaries. |
+| `APP_ACCESS_KEY` | unset (public API) | Makes the server private: every call except `/api/health` needs this key in `X-App-Key` (or the admin key). |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | unset / `gemini-2.5-flash` | Use Gemini for summaries (recommended: reads whole transcripts in one pass). |
 | `OLLAMA_API_URL` / `OLLAMA_MODEL` | localhost / `gemma3:4b` | Local LLM fallback. |
 | `YOUTUBE_API_KEY` | unset | Official YouTube Data API key for @handle lookups. Without it the public channel page is read once per lookup. |
 | `CONTACT_EMAIL` | unset | Shown in the app for creator removal requests. |
@@ -83,6 +84,12 @@ flutter analyze && flutter test
 ```
 
 Without `API_BASE_URL` the app uses `https://skimtube.onrender.com`.
+
+**Private (personal) use:** set `APP_ACCESS_KEY` on the server and build the app with the same key. Everyone else then gets 401 from every endpoint except `/api/health`:
+
+```bash
+flutter build apk --release --dart-define=APP_ACCESS_KEY=<same value as the server>
+```
 
 ## CI
 
