@@ -153,6 +153,23 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
                                 ],
                               ),
                             ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
+                            child: Row(
+                              children: [
+                                const Icon(Icons.auto_awesome_rounded, color: Color(0xFFCBD5E1), size: 16),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    video.isDescriptionBased
+                                        ? 'AI summary of the video description. It may contain mistakes. Watch the video for full context.'
+                                        : 'AI summary of the video captions. It may contain mistakes. Watch the video for full context.',
+                                    style: const TextStyle(color: Color(0xFFCBD5E1), fontSize: 12.5, height: 1.4),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                           Expanded(child: _buildMarkdownView(summaryContent)),
                         ],
                       ),

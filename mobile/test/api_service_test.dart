@@ -90,5 +90,22 @@ void main() {
     expect(saved.single.summaryApi, 'full');
     expect(saved.single.isBookmarked, true);
   });
-}
 
+  test('summarizeVideo posts captions and treats 409 as already in progress', () async {
+    SharedPreferences.setMockInitialValues({});
+    final bodies = <String>[];
+    var status = 409;
+    final api = ApiService(client: MockClient((req) async {
+      bodies.add(req.body);
+      return status == 409
+          ? http.Response('{"detail":"busy"}', 409)
+          : http.Response(jsonEncode({'video_id': 'ppppppppppp', 'summary_status': 'ready', 'short_summary': 'S'}), 200);
+    }));
+    expect(await api.summarizeVideo('ppppppppppp', transcript: 'words'), isNull);
+    status = 200;
+    final video = await api.summarizeVideo('ppppppppppp');
+    expect(video!.isPending, isFalse);
+    expect(jsonDecode(bodies.first)['transcript'], 'words');
+    expect(jsonDecode(bodies.last), isEmpty);
+  });
+}

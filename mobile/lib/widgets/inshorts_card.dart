@@ -37,10 +37,59 @@ class InShortsCard extends StatelessWidget {
   static const _actionColor = Color(0xFF374151);
 
   void _shareSummary() {
+    final summary = video.shortSummary.isEmpty ? '' : '${video.shortSummary}\n\n';
     Share.share(
-      '${video.title}\n\n${video.shortSummary}\n\n'
-      'Watch: https://www.youtube.com/watch?v=${video.videoId}\n\nSummarized by SkimTube',
+      '${video.title}\n\n$summary'
+      'Watch: https://www.youtube.com/watch?v=${video.videoId}\n\nAI summary by SkimTube',
       subject: video.title,
+    );
+  }
+
+  Widget _pendingSummary(bool working) {
+    return Semantics(
+      liveRegion: true,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (working)
+            const Padding(
+              padding: EdgeInsets.only(top: 2, right: 10),
+              child: SizedBox(
+                  width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF2563EB))),
+            )
+          else
+            const Padding(
+              padding: EdgeInsets.only(right: 8),
+              child: Icon(Icons.hourglass_top_rounded, size: 18, color: Color(0xFF4B5563)),
+            ),
+          Expanded(
+            child: Text(
+              working
+                  ? 'Summarizing this video…'
+                  : "The summary isn't ready yet. Pull down to refresh, or watch it on YouTube.",
+              style: const TextStyle(color: Color(0xFF374151), fontSize: 15, height: 1.5),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _aiLabel() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          const Icon(Icons.auto_awesome_rounded, size: 14, color: Color(0xFF4B5563)),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              video.isDescriptionBased ? 'AI summary · from the video description' : 'AI summary',
+              style: const TextStyle(color: Color(0xFF4B5563), fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -165,28 +214,33 @@ class InShortsCard extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(height: 12),
-                          Expanded(
-                            child: ShaderMask(
-                              shaderCallback: (rect) => const LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [Colors.black, Colors.black, Colors.transparent],
-                                stops: [0, 0.85, 1],
-                              ).createShader(rect),
-                              blendMode: BlendMode.dstIn,
-                              child: ClipRect(
-                                child: Text(
-                                  video.shortSummary,
-                                  overflow: TextOverflow.clip,
-                                  style: const TextStyle(
-                                    color: Color(0xFF374151),
-                                    fontSize: 15,
-                                    height: 1.55,
+                          if (video.isPending)
+                            _pendingSummary(provider.isSummarizing(video.videoId))
+                          else ...[
+                            _aiLabel(),
+                            Expanded(
+                              child: ShaderMask(
+                                shaderCallback: (rect) => const LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [Colors.black, Colors.black, Colors.transparent],
+                                  stops: [0, 0.85, 1],
+                                ).createShader(rect),
+                                blendMode: BlendMode.dstIn,
+                                child: ClipRect(
+                                  child: Text(
+                                    video.shortSummary,
+                                    overflow: TextOverflow.clip,
+                                    style: const TextStyle(
+                                      color: Color(0xFF374151),
+                                      fontSize: 15,
+                                      height: 1.55,
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
+                          ],
                         ],
                       ),
                     ),
@@ -244,9 +298,9 @@ class InShortsCard extends StatelessWidget {
                             button: true,
                             label: 'Open full digest',
                             excludeSemantics: true,
-                            onTap: () => _showFullSummaryModal(context),
+                            onTap: video.isPending ? null : () => _showFullSummaryModal(context),
                             child: InkWell(
-                              onTap: () => _showFullSummaryModal(context),
+                              onTap: video.isPending ? null : () => _showFullSummaryModal(context),
                               child: const Padding(
                                 padding: EdgeInsets.fromLTRB(18, 12, 8, 12),
                                 child: Column(
@@ -268,7 +322,7 @@ class InShortsCard extends StatelessWidget {
                                     ),
                                     SizedBox(height: 2),
                                     Text(
-                                      'Key takeaways and detailed notes',
+                                      'TL;DR and key takeaways',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 12),

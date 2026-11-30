@@ -6,10 +6,12 @@ import 'package:flutter_tts/flutter_tts.dart';
 import '../models/channel.dart';
 import '../models/video.dart';
 import '../services/api_service.dart';
+import '../services/caption_service.dart';
 
 class AppProvider with ChangeNotifier {
-  AppProvider({ApiService? apiService, FlutterTts? tts, bool autoLoad = true})
+  AppProvider({ApiService? apiService, CaptionService? captionService, FlutterTts? tts, bool autoLoad = true})
       : _apiService = apiService ?? ApiService(),
+        _captions = captionService ?? YoutubeCaptionService(),
         _ttsOverride = tts {
     if (autoLoad) {
       _initTts();
@@ -18,12 +20,14 @@ class AppProvider with ChangeNotifier {
   }
 
   final ApiService _apiService;
+  final CaptionService _captions;
   final FlutterTts? _ttsOverride;
   FlutterTts? _ttsInstance;
   FlutterTts get _tts => _ttsInstance ??= _ttsOverride ?? FlutterTts();
 
   static const Duration syncPollInterval = Duration(seconds: 5);
   static const int maxSyncPolls = 48; // ~4 minutes
+  static const int maxSummariesPerPass = 8;
 
   List<VideoModel> _videos = [];
   List<VideoModel> _bookmarks = [];
@@ -43,6 +47,11 @@ class AppProvider with ChangeNotifier {
   String? _currentlySpeakingVideoId;
   bool _disposed = false;
 
+  final Set<String> _summarizing = {};
+  final Set<String> _summaryAttempted = {};
+  bool _summaryPassRunning = false;
+  String? _contactEmail;
+
   List<VideoModel> get videos => _showBookmarkedOnly ? _bookmarks : _videos;
   List<VideoModel> get bookmarks => List.unmodifiable(_bookmarks);
   List<ChannelModel> get channels => List.unmodifiable(_channels);
@@ -57,13 +66,24 @@ class AppProvider with ChangeNotifier {
   String get searchQuery => _searchQuery;
   bool get isPlayingTts => _isPlayingTts;
   String? get currentlySpeakingVideoId => _currentlySpeakingVideoId;
+  bool isSummarizing(String videoId) => _summarizing.contains(videoId);
+  String? get contactEmail => _contactEmail;
 
   Future<void> init() async {
     _serverUrl = await _apiService.getServerUrl();
     _channels = await _apiService.getLocalChannels();
     _bookmarks = await _apiService.getBookmarks();
     _notify();
+    unawaited(_loadServerInfo());
     await refreshFeed();
+  }
+
+  Future<void> _loadServerInfo() async {
+    final email = (await _apiService.getServerInfo())?['contact_email'];
+    if (email is String && email.contains('@')) {
+      _contactEmail = email;
+      _notify();
+    }
   }
 
   void _notify() {
@@ -125,6 +145,7 @@ class AppProvider with ChangeNotifier {
       _videos = fresh;
       _errorMessage = null;
       _isOnline = true;
+      unawaited(summarizePending());
     } on ApiException catch (e) {
       _errorMessage = e.message;
       _isOnline = !e.isNetworkError;
@@ -134,6 +155,50 @@ class AppProvider with ChangeNotifier {
       _isLoading = false;
       _hasLoadedOnce = true;
       _notify();
+    }
+  }
+
+  /// Summarizes pending videos one at a time: captions are fetched on this
+  /// device and only their text is sent to the server, which falls back to the
+  /// public description when captions aren't available.
+  Future<void> summarizePending() async {
+    if (_summaryPassRunning) return;
+    _summaryPassRunning = true;
+    try {
+      final pending = _videos.where((v) => v.isPending && !_summaryAttempted.contains(v.videoId)).take(maxSummariesPerPass).toList();
+      for (final video in pending) {
+        if (_disposed) return;
+        _summaryAttempted.add(video.videoId);
+        _summarizing.add(video.videoId);
+        _notify();
+        try {
+          final transcript = _captions.isSupported ? await _captions.fetchTranscript(video.videoId) : null;
+          final updated = await _apiService.summarizeVideo(video.videoId, transcript: transcript);
+          if (updated != null) _replaceVideo(updated);
+        } on ApiException catch (e) {
+          debugPrint('Summary failed for ${video.videoId}: ${e.message}');
+          if (e.isNetworkError || e.message.contains('too often') || e.message.contains('busy')) break;
+        } catch (e) {
+          debugPrint('Summary failed for ${video.videoId}: $e');
+        } finally {
+          _summarizing.remove(video.videoId);
+          _notify();
+        }
+      }
+    } finally {
+      _summaryPassRunning = false;
+    }
+  }
+
+  void _replaceVideo(VideoModel updated) {
+    final bookmarked = isBookmarked(updated.videoId);
+    updated.isBookmarked = bookmarked;
+    final i = _videos.indexWhere((v) => v.videoId == updated.videoId);
+    if (i >= 0) _videos[i] = updated;
+    final b = _bookmarks.indexWhere((v) => v.videoId == updated.videoId);
+    if (b >= 0) {
+      _bookmarks[b] = updated;
+      unawaited(_apiService.saveBookmarks(_bookmarks));
     }
   }
 

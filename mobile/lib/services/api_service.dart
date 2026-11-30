@@ -81,14 +81,36 @@ class ApiService {
     return ApiException(fallback);
   }
 
-  Future<bool> checkHealth() async {
+  Future<bool> checkHealth() async => (await getServerInfo())?['status'] == 'online';
+
+  /// The server's health payload (includes `contact_email` for creator requests), or null.
+  Future<Map<String, dynamic>?> getServerInfo() async {
     try {
       final response = await _send((base) => _client.get(Uri.parse('$base/api/health')).timeout(const Duration(seconds: 6)));
       if (response.statusCode == 200) {
-        return jsonDecode(response.body)['status'] == 'online';
+        final data = jsonDecode(response.body);
+        if (data is Map<String, dynamic>) return data;
       }
     } catch (_) {}
-    return false;
+    return null;
+  }
+
+  /// Asks the server to summarize a pending video from captions this device
+  /// fetched. Without [transcript] the server uses the public description.
+  /// Returns null when another device is already summarizing it.
+  Future<VideoModel?> summarizeVideo(String videoId, {String? transcript}) async {
+    final response = await _send((base) => _client
+        .post(
+          Uri.parse('$base/api/videos/${Uri.encodeComponent(videoId)}/summary'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({if (transcript != null) 'transcript': transcript}),
+        )
+        .timeout(const Duration(seconds: 120)));
+    if (response.statusCode == 409) return null;
+    if (response.statusCode != 200) {
+      throw _errorFrom(response, "Couldn't summarize this video.");
+    }
+    return VideoModel.fromJson(jsonDecode(response.body));
   }
 
   Future<List<VideoModel>> getVideos({

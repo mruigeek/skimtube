@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../models/channel.dart';
 import '../providers/app_provider.dart';
@@ -90,9 +91,56 @@ class _SettingsScreenState extends State<SettingsScreen> {
             '• Your channel list and bookmarks are stored only on this device.\n\n'
             '• To build your feed, the app sends the YouTube channel IDs you follow to the SkimTube server. '
             'The server keeps public channel IDs and video summaries only, and deletes summaries after 24 hours.\n\n'
+            '• To summarize a video, this device downloads its public captions from YouTube and sends only the caption text to the server. '
+            'The text is used once to write the summary (with Google Gemini when configured) and is not stored.\n\n'
             '• Like any web service, the server sees your IP address. It is used for rate limiting and may appear in short-lived server logs.\n\n'
             '• Read-aloud uses your device\'s built-in text-to-speech engine.',
             style: TextStyle(color: _muted, fontSize: 14, height: 1.45),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close', style: TextStyle(color: Color(0xFF93C5FD))),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showAboutDialog(String? contactEmail) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E2634),
+        title: const Text('About & legal', style: TextStyle(color: Colors.white)),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                '• SkimTube is not affiliated with, endorsed by, or sponsored by YouTube or Google. '
+                'YouTube is a trademark of Google LLC.\n\n'
+                '• Summaries are written by AI from each video\'s public captions or description. They can contain '
+                'mistakes, and they are no substitute for the original video. Every card links back to the creator\'s video.\n\n'
+                '• SkimTube never shows or stores full transcripts.\n\n'
+                '• Creators can ask for their channel to be removed. We delete its summaries and stop adding it.',
+                style: TextStyle(color: _muted, fontSize: 14, height: 1.45),
+              ),
+              if (contactEmail != null) ...[
+                const SizedBox(height: 12),
+                TextButton.icon(
+                  onPressed: () => launchUrl(Uri(
+                    scheme: 'mailto',
+                    path: contactEmail,
+                    queryParameters: {'subject': 'SkimTube creator removal request'},
+                  )),
+                  icon: const Icon(Icons.mail_outline_rounded, color: Color(0xFF93C5FD)),
+                  label: Text('Creator requests: $contactEmail', style: const TextStyle(color: Color(0xFF93C5FD))),
+                ),
+              ],
+            ],
           ),
         ),
         actions: [
@@ -255,6 +303,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       subtitle: const Text('What is stored and where', style: TextStyle(color: _muted, fontSize: 12.5)),
                       trailing: const Icon(Icons.chevron_right_rounded, color: _muted),
                       onTap: _showPrivacyPolicyDialog,
+                    ),
+                    const Divider(height: 1, color: Colors.white12),
+                    ListTile(
+                      leading: const Icon(Icons.info_outline_rounded, color: Color(0xFF93C5FD)),
+                      title: const Text('About & legal',
+                          style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold)),
+                      subtitle: const Text('AI summaries, YouTube notice, creator requests',
+                          style: TextStyle(color: _muted, fontSize: 12.5)),
+                      trailing: const Icon(Icons.chevron_right_rounded, color: _muted),
+                      onTap: () => _showAboutDialog(provider.contactEmail),
                     ),
                   ],
                 ),

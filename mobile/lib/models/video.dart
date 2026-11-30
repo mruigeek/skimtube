@@ -13,6 +13,7 @@ class VideoModel {
   final String? labelLocal;
   final String? summaryApi;
   final String? summaryLocal;
+  final String summaryStatus;
 
   VideoModel({
     required this.id,
@@ -29,7 +30,14 @@ class VideoModel {
     this.labelLocal,
     this.summaryApi,
     this.summaryLocal,
+    this.summaryStatus = 'ready',
   });
+
+  /// True until a device sends captions (or asks for a description-based summary).
+  bool get isPending => summaryStatus == 'pending';
+
+  /// True when the summary came from the video description rather than captions.
+  bool get isDescriptionBased => (labelApi ?? labelLocal) == 'Description';
 
   String get fullSummary {
     if (summaryApi != null && summaryApi!.isNotEmpty) return summaryApi!;
@@ -56,6 +64,7 @@ class VideoModel {
       labelLocal: json['label_local'],
       summaryApi: json['summary_api'],
       summaryLocal: json['summary_local'],
+      summaryStatus: json['summary_status'] ?? 'ready',
     );
   }
 
@@ -74,5 +83,6 @@ class VideoModel {
         'label_local': labelLocal,
         'summary_api': summaryApi,
         'summary_local': summaryLocal,
+        'summary_status': summaryStatus,
       };
 }
