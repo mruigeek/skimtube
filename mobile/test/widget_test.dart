@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skimtube/main.dart';
 import 'package:skimtube/providers/app_provider.dart';
@@ -170,5 +171,31 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('not affiliated with'), findsOneWidget);
     expect(find.text('Creator requests: takedown@example.com'), findsOneWidget);
+  });
+
+  testWidgets('caption-capable devices upgrade description summaries and retry failures', (tester) async {
+    SharedPreferences.setMockInitialValues({'local_channels_json': channelJson});
+    final captions = FakeCaptions('caption text from the device');
+    var posts = 0;
+    late AppProvider provider;
+    await pumpApp(tester, MockClient((req) async {
+      if (req.method == 'POST') {
+        posts++;
+        if (posts == 1) return http.Response('{"detail":"Couldn\'t summarize this video right now."}', 502);
+        return http.Response(jsonEncode({...video('ddddddddddd'), 'label_api': 'Captions'}), 200);
+      }
+      if (req.url.path == '/api/videos') {
+        return http.Response(jsonEncode([{...video('ddddddddddd'), 'label_api': 'Description'}]), 200);
+      }
+      return http.Response('{}', 200);
+    }), captions: captions);
+    await tester.pumpAndSettle();
+    provider = tester.element(find.byType(MaterialApp)).read<AppProvider>();
+    expect(posts, 1);
+    expect(find.text('AI summary · from the video description'), findsOneWidget);
+    await provider.refreshFeed();
+    await tester.pumpAndSettle();
+    expect(posts, 2);
+    expect(find.text('AI summary'), findsOneWidget);
   });
 }

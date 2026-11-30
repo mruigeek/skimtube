@@ -165,7 +165,12 @@ class AppProvider with ChangeNotifier {
     if (_summaryPassRunning) return;
     _summaryPassRunning = true;
     try {
-      final pending = _videos.where((v) => v.isPending && !_summaryAttempted.contains(v.videoId)).take(maxSummariesPerPass).toList();
+      // Description summaries are upgraded once when this device can fetch captions.
+      final pending = _videos
+          .where((v) => v.isPending || (_captions.isSupported && v.isDescriptionBased))
+          .where((v) => !_summaryAttempted.contains(v.videoId))
+          .take(maxSummariesPerPass)
+          .toList();
       for (final video in pending) {
         if (_disposed) return;
         _summaryAttempted.add(video.videoId);
@@ -173,12 +178,16 @@ class AppProvider with ChangeNotifier {
         _notify();
         try {
           final transcript = _captions.isSupported ? await _captions.fetchTranscript(video.videoId) : null;
+          if (transcript == null && !video.isPending) continue;
           final updated = await _apiService.summarizeVideo(video.videoId, transcript: transcript);
           if (updated != null) _replaceVideo(updated);
         } on ApiException catch (e) {
+          // Let the next refresh retry once the server can summarize again.
+          _summaryAttempted.remove(video.videoId);
           debugPrint('Summary failed for ${video.videoId}: ${e.message}');
           if (e.isNetworkError || e.message.contains('too often') || e.message.contains('busy')) break;
         } catch (e) {
+          _summaryAttempted.remove(video.videoId);
           debugPrint('Summary failed for ${video.videoId}: $e');
         } finally {
           _summarizing.remove(video.videoId);
