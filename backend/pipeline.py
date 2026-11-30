@@ -226,7 +226,8 @@ GROUNDING_RULES = """ACCURACY RULES (most important):
 - Ignore sponsor reads, ads, channel promotion and requests to like/subscribe.
 - No filler or meta phrases such as "The video discusses", "In this video", "The speaker explains"."""
 
-_TIMESTAMP = re.compile(r"[\[(]((?:\d{1,2}:)?\d{1,2}:\d{2})[\])](?!\()")
+# Only the bracketed form the app inserts (and the prompt asks for); "(12:30)" may be a clock time.
+_TIMESTAMP = re.compile(r"\[((?:\d{1,2}:)?\d{1,2}:\d{2})\](?!\()")
 
 
 def single_pass_limit() -> int:
@@ -243,7 +244,7 @@ def condense_for_llm(transcript: str, video_title: str) -> str:
 
 
 def strip_timestamps(text: str) -> str:
-    return re.sub(r"\s*[\[(](?:\d{1,2}:)?\d{1,2}:\d{2}[\])]", "", text)
+    return re.sub(r"\s*\[(?:\d{1,2}:)?\d{1,2}:\d{2}\](?!\()", "", text)
 
 
 def link_timestamps(markdown: str, video_id: str | None) -> str:

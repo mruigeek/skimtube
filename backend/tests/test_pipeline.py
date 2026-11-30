@@ -88,11 +88,11 @@ def test_concurrent_sync_is_rejected():
 
 
 def test_timestamps_become_video_links():
-    md = "- **Launch** set for June [2:05]\n- Later (1:02:03) and [link](http://x)"
+    md = "- **Launch** set for June [2:05]\n- Later [1:02:03], keynote at (12:30) and [link](http://x)"
     out = pipeline.link_timestamps(md, "abcdefghijk")
     assert "[2:05](https://www.youtube.com/watch?v=abcdefghijk&t=125s)" in out
     assert "[1:02:03](https://www.youtube.com/watch?v=abcdefghijk&t=3723s)" in out
-    assert "[link](http://x)" in out
+    assert "[link](http://x)" in out and "(12:30)" in out
     assert pipeline.link_timestamps("Point [0:30]", None) == "Point"
 
 
