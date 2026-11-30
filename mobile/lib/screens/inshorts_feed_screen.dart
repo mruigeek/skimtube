@@ -261,6 +261,7 @@ class _InShortsFeedScreenState extends State<InShortsFeedScreen> {
                         button: true,
                         label: 'Bookmarks. Go back to feed',
                         excludeSemantics: true,
+                        onTap: () => widget.isBookmarksPage ? Navigator.pop(context) : provider.toggleBookmarkedOnly(),
                         child: InkWell(
                           borderRadius: BorderRadius.circular(18),
                           onTap: () => widget.isBookmarksPage ? Navigator.pop(context) : provider.toggleBookmarkedOnly(),

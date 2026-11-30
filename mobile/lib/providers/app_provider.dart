@@ -235,7 +235,9 @@ class AppProvider with ChangeNotifier {
     _notify();
     final before = _videos.map((v) => v.videoId).toSet();
     try {
-      await _apiService.triggerSync(_channelIds);
+      if (!await _apiService.triggerSync(_channelIds)) {
+        return 'Another sync is running on the server. Please try again in a few minutes.';
+      }
       for (var i = 0; i < maxSyncPolls; i++) {
         await Future.delayed(syncPollInterval);
         if (_disposed) return '';

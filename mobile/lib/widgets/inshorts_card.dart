@@ -244,6 +244,7 @@ class InShortsCard extends StatelessWidget {
                             button: true,
                             label: 'Open full digest',
                             excludeSemantics: true,
+                            onTap: () => _showFullSummaryModal(context),
                             child: InkWell(
                               onTap: () => _showFullSummaryModal(context),
                               child: const Padding(
