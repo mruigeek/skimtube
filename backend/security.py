@@ -6,17 +6,25 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from collections import defaultdict, deque
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from fastapi import Header, HTTPException, Request, status
 
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
-HANDLE_RE = re.compile(r"^@?[A-Za-z0-9._-]{3,100}$")
+_HANDLE_PUNCT = set("._-·")
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
-_YOUTUBE_PATH_RE = re.compile(r"^/(@[A-Za-z0-9._-]{3,100}|channel/UC[A-Za-z0-9_-]{22}|c/[A-Za-z0-9._-]{1,100}|user/[A-Za-z0-9._-]{1,100})/?")
+_YOUTUBE_PATH_RE = re.compile(r"^/(@[^/]+|channel/UC[A-Za-z0-9_-]{22}|c/[^/]+|user/[A-Za-z0-9._-]{1,100})(/|$)")
+
+
+def _is_handle_text(value: str, min_len: int = 3) -> bool:
+    """YouTube handles may use letters, digits and combining marks from any script."""
+    return min_len <= len(value) <= 100 and all(
+        ch.isalnum() or ch in _HANDLE_PUNCT or unicodedata.category(ch).startswith("M") for ch in value
+    )
 
 
 def is_valid_channel_id(value: str) -> bool:
@@ -46,31 +54,42 @@ def normalize_channel_input(raw: str) -> Optional[str]:
             return None
         if parsed.port not in (None, 80, 443) or parsed.username or parsed.password:
             return None
-        match = _YOUTUBE_PATH_RE.match(parsed.path or "")
+        match = _YOUTUBE_PATH_RE.match(unquote(parsed.path or ""))
         if not match:
             return None
         segment = match.group(1)
         if segment.startswith("channel/"):
             return segment[len("channel/"):]
-        return f"https://www.youtube.com/{segment}"
+        if segment.startswith("@") and not _is_handle_text(segment[1:]):
+            return None
+        if segment.startswith("c/") and not _is_handle_text(segment[2:], min_len=1):
+            return None
+        return f"https://www.youtube.com/{quote(segment, safe='/@')}"
 
-    if HANDLE_RE.match(value):
+    if _is_handle_text(value[1:] if value.startswith("@") else value):
         handle = value if value.startswith("@") else f"@{value}"
-        return f"https://www.youtube.com/{handle}"
+        return f"https://www.youtube.com/{quote(handle, safe='@')}"
     return None
 
 
 def client_ip(request: Request) -> str:
-    """Best-effort client IP behind a reverse proxy (Render/Cloudflare add the real IP last)."""
-    for header in ("cf-connecting-ip", "true-client-ip"):
+    """Client IP used for rate limiting.
+
+    Only proxy-set values are trusted: CLIENT_IP_HEADER (e.g. cf-connecting-ip) when configured,
+    otherwise the last X-Forwarded-For hop (appended by the proxy) when TRUST_PROXY is true.
+    Set TRUST_PROXY=false when the app is exposed directly, so callers cannot pick their identity.
+    """
+    header = os.getenv("CLIENT_IP_HEADER", "").strip().lower()
+    if header:
         value = request.headers.get(header)
         if value:
             return value.strip()
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
-        if hops:
-            return hops[-1]
+    if os.getenv("TRUST_PROXY", "true").lower() == "true":
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+            if hops:
+                return hops[-1]
     return request.client.host if request.client else "unknown"
 
 
@@ -82,18 +101,25 @@ class RateLimiter:
         self.window = window_seconds
         self._hits: dict[str, deque] = defaultdict(deque)
         self._lock = threading.Lock()
+        self._next_prune = 0.0
+
+    def _prune(self, now: float):
+        stale = [k for k, v in self._hits.items() if not v or now - v[-1] > self.window]
+        for k in stale:
+            del self._hits[k]
+        self._next_prune = now + self.window
 
     def allow(self, key: str) -> bool:
         now = time.monotonic()
         with self._lock:
+            if now >= self._next_prune:
+                self._prune(now)
             hits = self._hits[key]
             while hits and now - hits[0] > self.window:
                 hits.popleft()
             if len(hits) >= self.limit:
                 return False
             hits.append(now)
-            if len(self._hits) > 10000:
-                self._hits = defaultdict(deque, {k: v for k, v in self._hits.items() if v})
             return True
 
     def reset(self):
