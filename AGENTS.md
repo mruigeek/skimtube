@@ -1,4 +1,4 @@
-# AGENT.md — YouTube Summarizer Project Context
+# AGENTS.md — SkimTube Project Context
 
 ## Project Overview
 
@@ -41,18 +41,3 @@ Summaries should feel like notes from an expert who watched the video, not a bot
 - If the video is news: WHO / WHAT / WHERE / WHEN / WHY format
 - If the video is tutorial/tech: steps, tools, commands, decisions explained
 - If the video is opinion/analysis: the actual argument chain, not a restatement of the topic
-
-## Key Files
-
-| File | Purpose |
-|------|---------|
-| `backend/pipeline.py` | Summarization pipeline |
-| `backend/app.py` | API |
-| `backend/requirements.txt` | Python deps |
-
-## Environment
-
-- Python 3.8+
-- Ollama running locally at `http://localhost:11434`
-- Model: `gemma3:4b` (can be swapped via `OLLAMA_MODEL` constant)
-- No external API keys required
