@@ -344,3 +344,11 @@ def test_legacy_custom_urls_skip_the_username_lookup(monkeypatch):
     monkeypatch.setattr(app_module, "_resolve_with_data_api", lambda *a: pytest.fail("used forUsername for /c/"))
     monkeypatch.setattr(app_module, "_fetch_youtube_page", lambda t: '"externalId":"UC' + "C" * 22 + '"')
     assert app_module.resolve_channel_id("https://www.youtube.com/c/SomeAlias") == "UC" + "C" * 22
+
+
+def test_failed_caption_upgrade_keeps_existing_digest(client, fake_llm, monkeypatch):
+    client.post("/api/videos/ppppppppppp/summary", json={})
+    monkeypatch.setattr(pipeline, "generate_full_digest", lambda *a: None)
+    assert client.post("/api/videos/ppppppppppp/summary", json={"transcript": TRANSCRIPT}).status_code == 502
+    detail = client.get("/api/videos/ppppppppppp").json()
+    assert detail["label_api"] == "Description" and detail["summary_api"] == "## TL;DR\nok"

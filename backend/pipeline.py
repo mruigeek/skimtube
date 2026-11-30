@@ -472,6 +472,8 @@ def summarize_video(db: Session, video: Video, transcript: str | None) -> bool:
     if not short_summary:
         return False
     full_digest = generate_full_digest(source, video.title, video.channel_name)
+    if not full_digest and video.summary_status == "ready":
+        return False  # Keep the existing summary and digest rather than downgrading them.
 
     video.short_summary = short_summary
     video.summary_api = full_digest
