@@ -419,6 +419,10 @@ def summarize_video(video_id: str, body: SummaryRequest, request: Request, db: S
             raise HTTPException(status_code=409, detail="This video is already being summarized.")
         _summarizing.add(video_id)
     try:
+        # Another request may have finished between the readiness check and claiming the video.
+        db.refresh(video)
+        if video.summary_status == "ready" and not (transcript and video.label_api == "Description"):
+            return video
         if not pipeline.llm_available():
             raise HTTPException(status_code=503, detail="Summaries are temporarily unavailable.")
         enforce(summary_global_limiter, "global", "The server is busy. Please try again later.")

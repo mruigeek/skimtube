@@ -352,3 +352,21 @@ def test_failed_caption_upgrade_keeps_existing_digest(client, fake_llm, monkeypa
     assert client.post("/api/videos/ppppppppppp/summary", json={"transcript": TRANSCRIPT}).status_code == 502
     detail = client.get("/api/videos/ppppppppppp").json()
     assert detail["label_api"] == "Description" and detail["summary_api"] == "## TL;DR\nok"
+
+
+def test_late_description_request_does_not_overwrite_caption_summary(client, fake_llm, monkeypatch):
+    real_refresh = None
+
+    def finish_with_captions_first(self, instance, *a, **kw):
+        db = SessionLocal()
+        v = db.query(Video).filter(Video.video_id == "ppppppppppp").one()
+        v.summary_status, v.label_api, v.short_summary = "ready", "Captions", "from captions"
+        db.commit()
+        db.close()
+        return real_refresh(self, instance, *a, **kw)
+
+    from sqlalchemy.orm import Session as OrmSession
+    real_refresh = OrmSession.refresh
+    monkeypatch.setattr(OrmSession, "refresh", finish_with_captions_first)
+    body = client.post("/api/videos/ppppppppppp/summary", json={}).json()
+    assert body["label_api"] == "Captions" and fake_llm == []
