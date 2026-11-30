@@ -3,6 +3,7 @@ import json
 import logging
 import os
 
+from dotenv import load_dotenv
 from sqlalchemy import (
     Boolean,
     Column,
@@ -16,6 +17,8 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
+
+load_dotenv()
 
 logger = logging.getLogger("skimtube.db")
 
