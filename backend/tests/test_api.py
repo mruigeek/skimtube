@@ -342,5 +342,5 @@ def test_blocked_videos_are_hidden_from_detail_and_not_recorded(client):
 def test_legacy_custom_urls_skip_the_username_lookup(monkeypatch):
     monkeypatch.setenv("YOUTUBE_API_KEY", "yt-key")
     monkeypatch.setattr(app_module, "_resolve_with_data_api", lambda *a: pytest.fail("used forUsername for /c/"))
-    monkeypatch.setattr(app_module, "_fetch_youtube_page", lambda t: '"channelId":"UC' + "C" * 22 + '"')
+    monkeypatch.setattr(app_module, "_fetch_youtube_page", lambda t: '"externalId":"UC' + "C" * 22 + '"')
     assert app_module.resolve_channel_id("https://www.youtube.com/c/SomeAlias") == "UC" + "C" * 22
