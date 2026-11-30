@@ -358,7 +358,7 @@ def add_channel(channel: ChannelCreate, request: Request, db: Session = Depends(
         touch_channels(db, [resolved_id])
         return existing
 
-    if db.query(Channel).count() >= MAX_TOTAL_CHANNELS:
+    if not has_capacity(db):
         raise HTTPException(status_code=503, detail="This server is at capacity. Please try again later.")
 
     name = fetch_channel_title(resolved_id)
@@ -370,6 +370,41 @@ def add_channel(channel: ChannelCreate, request: Request, db: Session = Depends(
     db.commit()
     db.refresh(new_ch)
     return new_ch
+
+
+def has_capacity(db: Session) -> bool:
+    """True when another channel fits, evicting channels no device has requested recently."""
+    if db.query(Channel).count() < MAX_TOTAL_CHANNELS:
+        return True
+    cutoff = utcnow() - datetime.timedelta(days=pipeline.CHANNEL_IDLE_DAYS)
+    idle = [
+        cid for (cid,) in db.query(Channel.channel_id).filter(
+            (Channel.last_requested_at == None) | (Channel.last_requested_at < cutoff)  # noqa: E711
+        ).all()
+    ]
+    if idle:
+        db.query(Video).filter(Video.channel_id.in_(idle)).delete(synchronize_session=False)
+        db.query(Channel).filter(Channel.channel_id.in_(idle)).delete(synchronize_session=False)
+        db.commit()
+    return db.query(Channel).count() < MAX_TOTAL_CHANNELS
+
+
+MAX_AUTO_REGISTER_PER_SYNC = 10
+
+
+def register_known_ids(db: Session, ids: list[str]) -> list[str]:
+    """Return the IDs the server knows, re-registering valid IDs a device already follows
+    (e.g. after the database was reset or migrated)."""
+    known = {c for (c,) in db.query(Channel.channel_id).filter(Channel.channel_id.in_(ids)).all()}
+    for cid in [c for c in ids if c not in known][:MAX_AUTO_REGISTER_PER_SYNC]:
+        if not has_capacity(db):
+            break
+        name = fetch_channel_title(cid)
+        if name:
+            db.add(Channel(channel_id=cid, name=name, last_requested_at=utcnow()))
+            db.commit()
+            known.add(cid)
+    return [cid for cid in ids if cid in known]
 
 
 @app.post("/api/sync")
@@ -386,17 +421,19 @@ def trigger_sync(
         if not ids:
             raise HTTPException(status_code=400, detail="channel_ids is required.")
         enforce(sync_ip_limiter, client_ip(request), "You're syncing too often. Please try again later.")
-        enforce(sync_global_limiter, "global", "The server is busy. Please try again later.")
 
     if pipeline.is_syncing():
         return {"status": "already_syncing", "message": "A sync is already running."}
 
     if ids:
-        known = {c for (c,) in db.query(Channel.channel_id).filter(Channel.channel_id.in_(ids)).all()}
-        ids = [cid for cid in ids if cid in known]
+        ids = register_known_ids(db, ids)
         if not ids:
             raise HTTPException(status_code=404, detail="None of these channels are registered. Add them first.")
         touch_channels(db, ids)
+
+    if not admin:
+        # Charge the shared budget only for syncs that will actually run.
+        enforce(sync_global_limiter, "global", "The server is busy. Please try again later.")
 
     background_tasks.add_task(pipeline.process_all_channels, None, ids or None)
     return {"status": "sync_started", "message": "Sync started."}

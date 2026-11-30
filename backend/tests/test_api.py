@@ -78,9 +78,11 @@ def test_schedule_validation(client):
     assert bad.status_code == 422
 
 
-def test_public_sync_requires_known_channels_and_is_rate_limited(client):
+def test_public_sync_requires_known_channels_and_is_rate_limited(client, monkeypatch):
+    monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: None)
     assert client.post("/api/sync").status_code == 400
     assert client.post("/api/sync", json={"channel_ids": ["UC" + "Z" * 22]}).status_code == 404
+    assert app_module.sync_global_limiter._hits.get("global") is None
     for _ in range(app_module.sync_ip_limiter.limit - 1):
         assert client.post("/api/sync", json={"channel_ids": [CH_A]}).status_code == 200
     assert client.post("/api/sync", json={"channel_ids": [CH_A]}).status_code == 429
@@ -111,3 +113,34 @@ def test_security_headers(client):
     res = client.get("/api/health")
     assert res.headers["x-content-type-options"] == "nosniff"
     assert res.headers["cache-control"] == "no-store"
+
+
+def test_sync_reregisters_followed_channels_missing_from_server(client, monkeypatch):
+    new_id = "UC" + "N" * 22
+    monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: "Newly Known")
+    assert client.post("/api/sync", json={"channel_ids": [new_id]}).json()["status"] == "sync_started"
+    db = SessionLocal()
+    assert db.query(Channel).filter(Channel.channel_id == new_id).one().name == "Newly Known"
+    db.close()
+
+
+def test_busy_sync_does_not_charge_global_budget(client, monkeypatch):
+    monkeypatch.setattr(pipeline, "is_syncing", lambda: True)
+    assert client.post("/api/sync", json={"channel_ids": [CH_A]}).json()["status"] == "already_syncing"
+    assert app_module.sync_global_limiter._hits.get("global") is None
+
+
+def test_full_registry_evicts_idle_channels(client, monkeypatch):
+    monkeypatch.setattr(app_module, "MAX_TOTAL_CHANNELS", 2)
+    monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: "Gamma")
+    db = SessionLocal()
+    db.query(Channel).filter(Channel.channel_id == CH_A).update({Channel.last_requested_at: utcnow()})
+    db.query(Channel).filter(Channel.channel_id == CH_B).update(
+        {Channel.last_requested_at: utcnow() - datetime.timedelta(days=30)})
+    db.commit()
+    gamma = "UC" + "G" * 22
+    assert client.post("/api/channels", json={"channel_id": gamma}).status_code == 200
+    remaining = {c.channel_id for c in db.query(Channel).all()}
+    assert remaining == {CH_A, gamma}
+    assert db.query(Video).filter(Video.channel_id == CH_B).count() == 0
+    db.close()
