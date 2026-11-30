@@ -20,7 +20,7 @@ YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
 _YOUTUBE_PATH_RE = re.compile(r"^/(@[^/]+|channel/UC[A-Za-z0-9_-]{22}|c/[^/]+|user/[A-Za-z0-9._-]{1,100})(/|$)")
 
 
-def _is_handle_text(value: str, min_len: int = 3) -> bool:
+def _is_handle_text(value: str, min_len: int = 1) -> bool:
     """YouTube handles may use letters, digits and combining marks from any script."""
     return min_len <= len(value) <= 100 and all(
         ch.isalnum() or ch in _HANDLE_PUNCT or unicodedata.category(ch).startswith("M") for ch in value
@@ -62,7 +62,7 @@ def normalize_channel_input(raw: str) -> Optional[str]:
             return segment[len("channel/"):]
         if segment.startswith("@") and not _is_handle_text(segment[1:]):
             return None
-        if segment.startswith("c/") and not _is_handle_text(segment[2:], min_len=1):
+        if segment.startswith("c/") and not _is_handle_text(segment[2:]):
             return None
         return f"https://www.youtube.com/{quote(segment, safe='/@')}"
 
@@ -121,6 +121,13 @@ class RateLimiter:
                 return False
             hits.append(now)
             return True
+
+    def would_allow(self, key: str) -> bool:
+        """Check without consuming a slot."""
+        now = time.monotonic()
+        with self._lock:
+            hits = self._hits.get(key)
+            return not hits or sum(1 for t in hits if now - t <= self.window) < self.limit
 
     def reset(self):
         with self._lock:

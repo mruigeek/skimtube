@@ -21,6 +21,7 @@ CID = "UC" + "a" * 22
         ("https://www.youtube.com/@%E0%A4%AA%E0%A4%82%E0%A4%95%E0%A4%9C/videos",
          "https://www.youtube.com/@%E0%A4%AA%E0%A4%82%E0%A4%95%E0%A4%9C"),
         ("https://www.youtube.com/@Café", "https://www.youtube.com/@Caf%C3%A9"),
+        ("@李", "https://www.youtube.com/@%E6%9D%8E"),
     ],
 )
 def test_normalize_accepts_youtube_references(raw, expected):
