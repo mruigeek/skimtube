@@ -373,8 +373,12 @@ def add_channel(channel: ChannelCreate, request: Request, db: Session = Depends(
 
 def make_room(db: Session, keep: frozenset[str] = frozenset()) -> bool:
     """Ensure one more channel fits, evicting the least recently requested idle channel if needed."""
-    if db.query(Channel).count() < MAX_TOTAL_CHANNELS:
+    count = db.query(Channel).count()
+    if count < MAX_TOTAL_CHANNELS:
         return True
+    if count > MAX_TOTAL_CHANNELS:
+        # Evicting a single channel would not free a slot (cap was lowered); don't delete anything.
+        return False
     cutoff = utcnow() - datetime.timedelta(days=pipeline.CHANNEL_IDLE_DAYS)
     query = db.query(Channel).filter(
         (Channel.last_requested_at == None) | (Channel.last_requested_at < cutoff)  # noqa: E711
@@ -387,7 +391,7 @@ def make_room(db: Session, keep: frozenset[str] = frozenset()) -> bool:
     db.query(Video).filter(Video.channel_id == victim.channel_id).delete(synchronize_session=False)
     db.delete(victim)
     db.commit()
-    return db.query(Channel).count() < MAX_TOTAL_CHANNELS
+    return True
 
 
 MAX_AUTO_REGISTER_PER_SYNC = 10

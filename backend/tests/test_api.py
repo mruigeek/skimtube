@@ -190,3 +190,13 @@ def test_busy_global_budget_rejects_before_registering(client, monkeypatch):
     db = SessionLocal()
     assert db.query(Channel).count() == 2
     db.close()
+
+
+def test_over_cap_add_does_not_evict(client, monkeypatch):
+    monkeypatch.setattr(app_module, "MAX_TOTAL_CHANNELS", 1)
+    monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: "Gamma")
+    db = SessionLocal()
+    _age_channels(db, [], {CH_A: 30, CH_B: 30})
+    assert client.post("/api/channels", json={"channel_id": "UC" + "G" * 22}).status_code == 503
+    assert db.query(Channel).count() == 2
+    db.close()
