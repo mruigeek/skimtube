@@ -118,6 +118,7 @@ STRICT INSTRUCTIONS:
 - Extract 3-6 bullet points containing concrete, specific numbers, names, tools, decisions, or steps.
 - DO NOT use filler or meta-talk like "The speaker talks about" or "This section explains". State facts directly.
 - Ensure the output has ONLY bullet points.
+- If the segment contains [m:ss] markers, end each bullet with the nearest preceding marker, e.g. [12:30].
 
 Segment Transcript:
 {chunk}
@@ -300,13 +301,13 @@ def generate_full_digest(transcript: str, video_title: str, channel_name: str, v
     else:
         guidance = "Analysis/opinion: give the actual argument chain, the evidence offered, and the practical advice."
 
+    has_timestamps = bool(_TIMESTAMP.search(transcript))
     source_text = condense_for_llm(transcript, video_title)
     n = len(source_text)
     count = "1-3" if n < 1000 else "3-5" if n < 6000 else "5-8" if n < 25000 else "6-10"
-    has_timestamps = bool(_TIMESTAMP.search(source_text))
     timestamp_rule = (
         "- End each takeaway with the timestamp where it is discussed, copied from the nearest preceding "
-        "[m:ss] marker in the source, in the form [m:ss]."
+        "[m:ss] marker in the source (or the marker on the matching source bullet), in the form [m:ss]."
         if has_timestamps else "- Do not invent timestamps."
     )
 
