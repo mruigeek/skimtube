@@ -249,7 +249,7 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
         physics: const BouncingScrollPhysics(),
         onTapLink: (text, href, title) {
           final uri = href == null ? null : Uri.tryParse(href);
-          if (uri != null && uri.host.endsWith('youtube.com')) {
+          if (uri != null && uri.scheme == 'https' && (uri.host == 'youtube.com' || uri.host.endsWith('.youtube.com'))) {
             launchUrl(uri, mode: LaunchMode.externalApplication);
           }
         },
