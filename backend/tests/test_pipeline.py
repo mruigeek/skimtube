@@ -108,3 +108,8 @@ def test_digest_prompt_is_grounded_and_asks_for_timestamps(monkeypatch):
     assert "&t=31s" in out
     short = pipeline.generate_short_inshorts_summary("[0:00] " + "fact " * 300, "T", "C")
     assert "[" not in short
+
+
+def test_card_cleanup_keeps_identifiers(monkeypatch):
+    monkeypatch.setattr(pipeline, "call_ollama", lambda p: "## Set **GEMINI_API_KEY** in `.env` [0:10]")
+    assert pipeline.generate_short_inshorts_summary("x " * 300, "T", "C") == "Set GEMINI_API_KEY in .env"
