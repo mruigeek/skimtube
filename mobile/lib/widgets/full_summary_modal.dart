@@ -1,20 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:provider/provider.dart';
-import 'package:url_launcher/url_launcher.dart';
-import 'package:intl/intl.dart';
 import '../models/video.dart';
 import '../providers/app_provider.dart';
+import 'inshorts_card.dart';
 
 class FullSummaryModal extends StatefulWidget {
   final String videoId;
   final VideoModel fallbackVideo;
 
   const FullSummaryModal({
-    Key? key,
+    super.key,
     required this.videoId,
     required this.fallbackVideo,
-  }) : super(key: key);
+  });
 
   @override
   State<FullSummaryModal> createState() => _FullSummaryModalState();
@@ -23,6 +22,7 @@ class FullSummaryModal extends StatefulWidget {
 class _FullSummaryModalState extends State<FullSummaryModal> {
   VideoModel? _fullVideo;
   bool _isLoading = true;
+  bool _detailUnavailable = false;
 
   @override
   void initState() {
@@ -44,36 +44,17 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
       if (mounted) {
         setState(() {
           _fullVideo = widget.fallbackVideo;
+          _detailUnavailable = !widget.fallbackVideo.hasFullSummary;
           _isLoading = false;
         });
       }
     }
   }
 
-  void _openYouTubeUrl() async {
-    final uri = Uri.parse('https://www.youtube.com/watch?v=${widget.videoId}');
-    if (await canLaunchUrl(uri)) {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    }
-  }
-
-  String _formatPublishedAt(String publishedAtStr) {
-    try {
-      final DateTime dt = DateTime.parse(publishedAtStr);
-      return DateFormat('dd MMM yyyy hh:mm a').format(dt);
-    } catch (_) {
-      return '';
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final video = _fullVideo ?? widget.fallbackVideo;
-    final String summaryContent = (video.summaryApi != null && video.summaryApi!.isNotEmpty)
-        ? video.summaryApi!
-        : (video.summaryLocal != null && video.summaryLocal!.isNotEmpty)
-            ? video.summaryLocal!
-            : video.shortSummary;
+    final String summaryContent = video.fullSummary;
 
     return Center(
       child: ConstrainedBox(
@@ -92,7 +73,7 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
                 width: 40,
                 height: 4,
                 decoration: BoxDecoration(
-                  color: Colors.white30,
+                  color: Colors.white38,
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
@@ -109,10 +90,10 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
                         children: [
                           Text(
                             video.publishedAt.isNotEmpty
-                                ? '${video.channelName.toUpperCase()} • ${_formatPublishedAt(video.publishedAt)}'
+                                ? '${video.channelName.toUpperCase()} • ${formatPublishedAt(video.publishedAt)}'
                                 : video.channelName.toUpperCase(),
                             style: const TextStyle(
-                              color: Color(0xFFFF3B30),
+                              color: Color(0xFFFCA5A5),
                               fontSize: 13,
                               fontWeight: FontWeight.bold,
                             ),
@@ -120,7 +101,8 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
                           const SizedBox(height: 4),
                           Text(
                             video.title,
-                            maxLines: 2,
+                            maxLines: 3,
+                            semanticsLabel: video.title,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               color: Colors.white,
@@ -132,8 +114,9 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
                       ),
                     ),
                     IconButton(
+                      tooltip: 'Close',
                       onPressed: () => Navigator.pop(context),
-                      icon: const Icon(Icons.close_rounded, color: Colors.white70),
+                      icon: const Icon(Icons.close_rounded, color: Colors.white),
                     ),
                   ],
                 ),
@@ -143,8 +126,36 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
               // Single Full Summary Markdown Content View
               Expanded(
                 child: _isLoading
-                    ? const Center(child: CircularProgressIndicator(color: Color(0xFF2563EB)))
-                    : _buildMarkdownView(summaryContent),
+                    ? Semantics(
+                        label: 'Loading full digest',
+                        child: const Center(child: CircularProgressIndicator(color: Color(0xFF2563EB))),
+                      )
+                    : Column(
+                        children: [
+                          if (_detailUnavailable)
+                            Container(
+                              margin: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF3B2F12),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: const Row(
+                                children: [
+                                  Icon(Icons.cloud_off_rounded, color: Color(0xFFFCD34D), size: 20),
+                                  SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      "The full digest couldn't be loaded. Showing the short summary instead.",
+                                      style: TextStyle(color: Color(0xFFFDE68A), fontSize: 13, height: 1.4),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          Expanded(child: _buildMarkdownView(summaryContent)),
+                        ],
+                      ),
               ),
 
               // Bottom Action Bar: Open on YouTube
@@ -159,11 +170,11 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
                   child: SizedBox(
                     width: double.infinity,
                     child: ElevatedButton.icon(
-                      onPressed: _openYouTubeUrl,
+                      onPressed: () => openYouTubeVideo(context, widget.videoId),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: const Color(0xFFFF0000),
                         foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        minimumSize: const Size.fromHeight(52),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),
                         ),
@@ -221,10 +232,10 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
         styleSheet: MarkdownStyleSheet(
           h1: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
           h2: const TextStyle(color: Color(0xFF60A5FA), fontSize: 17, fontWeight: FontWeight.bold, height: 1.8),
-          h3: const TextStyle(color: Colors.white70, fontSize: 15, fontWeight: FontWeight.bold),
-          p: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 14, height: 1.6),
+          h3: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 15, fontWeight: FontWeight.bold),
+          p: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 15, height: 1.6),
           listBullet: const TextStyle(color: Color(0xFF60A5FA), fontSize: 16),
-          blockquote: const TextStyle(color: Color(0xFF94A3B8), fontStyle: FontStyle.italic),
+          blockquote: const TextStyle(color: Color(0xFFCBD5E1), fontStyle: FontStyle.italic),
           blockquoteDecoration: BoxDecoration(
             color: const Color(0xFF1E293B),
             borderRadius: BorderRadius.circular(8),

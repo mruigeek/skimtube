@@ -1,24 +1,67 @@
-import os
-import json
 import datetime
-from sqlalchemy import create_engine, Column, String, Integer, DateTime, Text, Boolean, ForeignKey
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, relationship
+import json
+import logging
+import os
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "summarizer.db")
-ENGINE = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
+from dotenv import load_dotenv
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    inspect,
+    text,
+)
+from sqlalchemy.orm import declarative_base, relationship, sessionmaker
+
+load_dotenv()
+
+logger = logging.getLogger("skimtube.db")
+
+_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+_DEFAULT_SQLITE_URL = f"sqlite:///{os.path.join(_BACKEND_DIR, 'summarizer.db')}"
+
+
+def _database_url() -> str:
+    url = os.getenv("DATABASE_URL", "").strip() or _DEFAULT_SQLITE_URL
+    # Heroku/Render/Supabase style URLs use the legacy "postgres://" scheme.
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+DATABASE_URL = _database_url()
+_IS_SQLITE = DATABASE_URL.startswith("sqlite")
+
+ENGINE = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False} if _IS_SQLITE else {},
+    pool_pre_ping=True,
+    **({} if _IS_SQLITE else {"pool_size": 5, "max_overflow": 5, "pool_recycle": 1800}),
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=ENGINE)
 
 Base = declarative_base()
+
+
+def utcnow() -> datetime.datetime:
+    """Naive UTC timestamp (all DB datetimes are stored as naive UTC)."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
 class Channel(Base):
     __tablename__ = "channels"
 
     id = Column(Integer, primary_key=True, index=True)
-    channel_id = Column(String, unique=True, index=True, nullable=False)
-    name = Column(String, nullable=False)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    channel_id = Column(String(64), unique=True, index=True, nullable=False)
+    name = Column(String(200), nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+    # Last time any client asked for this channel's feed; idle channels are not synced.
+    last_requested_at = Column(DateTime, default=utcnow, index=True)
 
     videos = relationship("Video", back_populates="channel_obj", cascade="all, delete-orphan")
 
@@ -27,50 +70,59 @@ class Video(Base):
     __tablename__ = "videos"
 
     id = Column(Integer, primary_key=True, index=True)
-    video_id = Column(String, unique=True, index=True, nullable=False)
-    channel_id = Column(String, ForeignKey("channels.channel_id"), index=True, nullable=False)
-    channel_name = Column(String, nullable=False)
-    title = Column(String, nullable=False)
+    video_id = Column(String(32), unique=True, index=True, nullable=False)
+    channel_id = Column(String(64), ForeignKey("channels.channel_id"), index=True, nullable=False)
+    channel_name = Column(String(200), nullable=False)
+    title = Column(String(500), nullable=False)
     published_at = Column(DateTime, index=True, nullable=False)
-    thumbnail_url = Column(String, nullable=False)
+    thumbnail_url = Column(String(500), nullable=False)
     short_summary = Column(Text, nullable=False)
     summary_file = Column(String, nullable=True)
     summary_api = Column(Text, nullable=True)
     summary_local = Column(Text, nullable=True)
-    label_api = Column(String, nullable=True)
-    label_local = Column(String, nullable=True)
-    content_type = Column(String, default="general", index=True)
+    label_api = Column(String(64), nullable=True)
+    label_local = Column(String(64), nullable=True)
+    content_type = Column(String(32), default="general", index=True)
     is_bookmarked = Column(Boolean, default=False, index=True)
-    processed_at = Column(DateTime, default=datetime.datetime.utcnow)
+    processed_at = Column(DateTime, default=utcnow)
 
     channel_obj = relationship("Channel", back_populates="videos")
 
 
+def _add_missing_columns():
+    """Minimal forward-only migration for columns added after the first release."""
+    inspector = inspect(ENGINE)
+    if "channels" not in inspector.get_table_names():
+        return
+    existing = {c["name"] for c in inspector.get_columns("channels")}
+    if "last_requested_at" not in existing:
+        with ENGINE.begin() as conn:
+            conn.execute(text("ALTER TABLE channels ADD COLUMN last_requested_at TIMESTAMP"))
+            conn.execute(text("UPDATE channels SET last_requested_at = created_at"))
+
+
 def init_db():
     Base.metadata.create_all(bind=ENGINE)
+    _add_missing_columns()
     seed_from_existing_json()
 
 
 def seed_from_existing_json():
-    """Migrate channels.json into SQLite if database is fresh."""
+    """Seed channels from backend/channels.json when present (self-hosted setups)."""
+    channels_file = os.path.join(_BACKEND_DIR, "channels.json")
+    if not os.path.exists(channels_file):
+        return
     db = SessionLocal()
     try:
-        parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        channels_file = os.path.join(parent_dir, "channels.json")
-        if not os.path.exists(channels_file):
-            channels_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "channels.json")
-        if os.path.exists(channels_file):
-            with open(channels_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                channels = data.get("channels", [])
-                for ch in channels:
-                    cid = ch.get("channel_id")
-                    cname = ch.get("name", "Unknown")
-                    if cid and not db.query(Channel).filter(Channel.channel_id == cid).first():
-                        db.add(Channel(channel_id=cid, name=cname))
-                db.commit()
+        with open(channels_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for ch in data.get("channels", []):
+            cid = ch.get("channel_id")
+            if cid and not db.query(Channel).filter(Channel.channel_id == cid).first():
+                db.add(Channel(channel_id=cid, name=ch.get("name", "Unknown")))
+        db.commit()
     except Exception as e:
-        print(f"[!] Warning: Seeding channels failed: {e}")
+        logger.warning("Seeding channels failed: %s", e)
     finally:
         db.close()
 

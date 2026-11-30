@@ -1,12 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:provider/provider.dart';
-import '../providers/app_provider.dart';
 import '../screens/settings_screen.dart';
 
 class WelcomeCard extends StatefulWidget {
-  const WelcomeCard({Key? key}) : super(key: key);
+  const WelcomeCard({super.key});
 
   @override
   State<WelcomeCard> createState() => _WelcomeCardState();
@@ -112,8 +110,8 @@ class _WelcomeCardState extends State<WelcomeCard> {
                           const Text(
                             'Instant Daily Video Digests',
                             style: TextStyle(
-                              color: Colors.white60,
-                              fontSize: 12,
+                              color: Color(0xFFCBD5E1),
+                              fontSize: 13,
                               fontWeight: FontWeight.w500,
                             ),
                           ),
@@ -210,9 +208,9 @@ class _WelcomeCardState extends State<WelcomeCard> {
                     children: [
                       // TTS Audio Button
                       IconButton(
-                        constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                         padding: EdgeInsets.zero,
-                        tooltip: 'Listen to welcome message',
+                        tooltip: _isSpeaking ? 'Stop reading aloud' : 'Read welcome message aloud',
                         onPressed: _toggleTts,
                         icon: Icon(
                           _isSpeaking ? Icons.volume_up_rounded : Icons.volume_mute_rounded,
@@ -223,7 +221,7 @@ class _WelcomeCardState extends State<WelcomeCard> {
                       Container(height: 16, width: 1, color: Colors.black12),
                       // Share Button
                       IconButton(
-                        constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                         padding: EdgeInsets.zero,
                         tooltip: 'Share SkimTube',
                         onPressed: _shareApp,
@@ -254,14 +252,11 @@ class _WelcomeCardState extends State<WelcomeCard> {
                             context,
                             MaterialPageRoute(builder: (context) => const SettingsScreen()),
                           );
-                          if (context.mounted) {
-                            Provider.of<AppProvider>(context, listen: false).refreshFeed();
-                          }
                         },
                         style: ElevatedButton.styleFrom(
                           backgroundColor: const Color(0xFF2563EB), // Royal Blue
                           foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          minimumSize: const Size.fromHeight(52),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12),
                           ),
