@@ -85,3 +85,26 @@ def test_concurrent_sync_is_rejected():
         assert pipeline.process_all_channels()["status"] == "already_syncing"
     finally:
         pipeline._sync_lock.release()
+
+
+def test_timestamps_become_video_links():
+    md = "- **Launch** set for June [2:05]\n- Later (1:02:03) and [link](http://x)"
+    out = pipeline.link_timestamps(md, "abcdefghijk")
+    assert "[2:05](https://www.youtube.com/watch?v=abcdefghijk&t=125s)" in out
+    assert "[1:02:03](https://www.youtube.com/watch?v=abcdefghijk&t=3723s)" in out
+    assert "[link](http://x)" in out
+    assert pipeline.link_timestamps("Point [0:30]", None) == "Point"
+
+
+def test_digest_prompt_is_grounded_and_asks_for_timestamps(monkeypatch):
+    prompts = []
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setattr(pipeline, "call_ollama", lambda p: prompts.append(p) or "## TL;DR\nX\n\n## Key Takeaways\n- **A** b [0:31]")
+    long_text = "[0:00] intro " + "word " * 10000 + "[0:31] point"
+    out = pipeline.generate_full_digest(long_text, "T", "C", "abcdefghijk")
+    assert len(prompts) == 1  # Gemini reads the whole transcript in one pass.
+    assert "Use ONLY information stated in the source text" in prompts[0]
+    assert "[m:ss]" in prompts[0] and long_text in prompts[0]
+    assert "&t=31s" in out
+    short = pipeline.generate_short_inshorts_summary("[0:00] " + "fact " * 300, "T", "C")
+    assert "[" not in short

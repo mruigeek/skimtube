@@ -156,7 +156,7 @@ def call_gemini(prompt: str) -> str | None:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048},
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 8192},
     }
     # Key goes in a header (never the URL) so it cannot leak into logs or exception messages.
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
@@ -218,170 +218,121 @@ def ensure_english_transcript(transcript: str, video_title: str) -> str:
     return transcript
 
 
+GROUNDING_RULES = """ACCURACY RULES (most important):
+- Use ONLY information stated in the source text. Never add outside knowledge, background, or guesses.
+- Copy every number, name, date, price, product and version exactly as stated. If unsure, leave it out.
+- Attribute opinions, predictions and claims to the speaker ("X argues...", "claims", "expects"); state facts plainly.
+- Captions are auto-transcribed and may misspell names; use the spelling from the title or description when they differ.
+- Ignore sponsor reads, ads, channel promotion and requests to like/subscribe.
+- No filler or meta phrases such as "The video discusses", "In this video", "The speaker explains"."""
+
+_TIMESTAMP = re.compile(r"[\[(]((?:\d{1,2}:)?\d{1,2}:\d{2})[\])](?!\()")
+
+
+def single_pass_limit() -> int:
+    """Gemini reads a whole transcript at once; small local models need it condensed first."""
+    return MAX_TRANSCRIPT_CHARS if os.getenv("GEMINI_API_KEY") else 25000
+
+
+def condense_for_llm(transcript: str, video_title: str) -> str:
+    if not os.getenv("GEMINI_API_KEY"):
+        transcript = ensure_english_transcript(transcript, video_title)
+    if len(transcript) > single_pass_limit():
+        return get_dense_takeaways_for_long_transcript(transcript, video_title)
+    return transcript
+
+
+def strip_timestamps(text: str) -> str:
+    return re.sub(r"\s*[\[(](?:\d{1,2}:)?\d{1,2}:\d{2}[\])]", "", text)
+
+
+def link_timestamps(markdown: str, video_id: str | None) -> str:
+    """Turn [m:ss] / (h:mm:ss) markers into links that open the video at that moment."""
+    if not video_id:
+        return strip_timestamps(markdown)
+
+    def to_link(match: re.Match) -> str:
+        parts = [int(p) for p in match.group(1).split(":")]
+        seconds = sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
+        return f"[{match.group(1)}](https://www.youtube.com/watch?v={video_id}&t={seconds}s)"
+
+    return _TIMESTAMP.sub(to_link, markdown)
+
+
 def generate_short_inshorts_summary(transcript: str, video_title: str, channel_name: str) -> str | None:
-    """Generate a crisp paragraph for mobile card UI, adapting length for short source text."""
-    transcript = ensure_english_transcript(transcript, video_title)
-    t_len = len(transcript)
-    if t_len > 25000:
-        source_text = get_dense_takeaways_for_long_transcript(transcript, video_title)
-    else:
-        source_text = transcript
+    """One accurate paragraph for the feed card."""
+    source_text = condense_for_llm(transcript, video_title)
+    words = "40 to 70" if len(source_text) < 1000 else "80 to 120"
 
-    # Adaptive length to avoid repeating info when source is small
-    if len(source_text) < 1000:
-        length_rule = "Write a short, clean paragraph between 40 and 70 words in English. Do NOT repeat the title or stretch the text. State only the facts available."
-    else:
-        length_rule = "Write EXACTLY ONE clean paragraph between 80 and 130 words long in English."
+    prompt = f"""You write the summary card for a personal video digest app. The reader wants to know, in 30 seconds,
+what this video actually says and whether it is worth watching.
 
-    prompt = f"""You are an expert news editor producing a byte-sized InShorts style summary for a mobile card app.
-If the source text is in a non-English language, translate and write the summary in clear English.
-
-Video Title: {video_title}
+Video title: {video_title}
 Channel: {channel_name}
 
-INSHORTS SUMMARY RULES:
-1. {length_rule}
-2. Lead immediately with the primary headline/hook in the first sentence.
-3. Follow with concrete facts, figures, tools, decisions, or quotes directly from the source text.
-4. Do NOT use filler words like "The video discusses", "In this video", "The speaker explains". State facts directly.
-5. End with a strong concluding sentence summarizing the overall takeaway.
+{GROUNDING_RULES}
 
-Source Text:
+CARD RULES:
+- ONE paragraph of {words} words, in English, even if the source is in another language.
+- First sentence: the single most important point or conclusion, stated directly.
+- Then the most important specifics: numbers, names, decisions, steps or recommendations.
+- No headings, bullets, timestamps or markdown. Do not repeat the title.
+
+Source text:
 {source_text}
 """
     result = call_ollama(prompt)
     if result:
-        clean_result = re.sub(r'#+\s*', '', result).strip()
-        clean_result = " ".join(clean_result.splitlines())
+        clean_result = strip_timestamps(re.sub(r"[#*_`]+", "", result)).strip()
+        clean_result = " ".join(clean_result.split())
         return clean_result or None
     return None
 
 
-def generate_full_digest(transcript: str, video_title: str, channel_name: str) -> str | None:
-    transcript = ensure_english_transcript(transcript, video_title)
+def generate_full_digest(transcript: str, video_title: str, channel_name: str, video_id: str | None = None) -> str | None:
+    """TL;DR + key takeaways, with links to the moment each point is made when captions have timestamps."""
     content_type = detect_content_type(channel_name, video_title)
-    
     if content_type == 'news':
-        guidance = "Focus on direct facts: WHO, WHAT, WHERE, WHEN, WHY, and key numerical impacts."
+        guidance = "News: cover WHO, WHAT, WHERE, WHEN, WHY and the concrete impact (numbers, people affected)."
     elif content_type == 'tech':
-        guidance = "Focus on direct technical specs: TOOLS USED, STEPS, COMMANDS, ARCHITECTURE, and ADVANTAGES."
+        guidance = "Tech: cover the tools, versions, steps, commands, architecture choices and trade-offs exactly as given."
     else:
-        guidance = "Focus on direct claims: CORE ARGUMENTS, CONCRETE METRICS, NUMBERS, and PRACTICAL TAKEAWAYS."
+        guidance = "Analysis/opinion: give the actual argument chain, the evidence offered, and the practical advice."
 
-    t_len = len(transcript)
-    
-    if t_len < 1000:
-        # Extremely short fallback description / transcript
-        prompt = f"""You are an expert content analyst producing a highly structured, concise summary digest of a YouTube video.
-If the text is in a non-English language, translate and write it entirely in clear English.
+    source_text = condense_for_llm(transcript, video_title)
+    n = len(source_text)
+    count = "1-3" if n < 1000 else "3-5" if n < 6000 else "5-8" if n < 25000 else "6-10"
+    has_timestamps = bool(_TIMESTAMP.search(source_text))
+    timestamp_rule = (
+        "- End each takeaway with the timestamp where it is discussed, copied from the nearest preceding "
+        "[m:ss] marker in the source, in the form [m:ss]."
+        if has_timestamps else "- Do not invent timestamps."
+    )
 
-Video Title: {video_title}
+    prompt = f"""You write the detailed digest for a personal video digest app. The reader uses it instead of watching,
+so every point must be accurate and useful on its own.
+
+Video title: {video_title}
 Channel: {channel_name}
-Category: {content_type}
-Guidance: {guidance}
+Focus: {guidance}
 
-STRICT OUTPUT & STYLE RULES:
-1. Output ONLY the markdown sections: `## TL;DR` and `## Key Takeaways`.
-2. Do NOT repeat the title or stretch the text. State only the facts available in 1-2 bullet points.
-3. ABSOLUTELY ZERO FILLER.
+{GROUNDING_RULES}
 
+OUTPUT FORMAT (markdown, English, nothing before or after):
 ## TL;DR
-[1 sentence high-level, punchy summary of the video]
+1-2 sentences with the core message or conclusion.
 
 ## Key Takeaways
-- [1–2 short, direct bullet points with concrete numbers, data, or facts]
+- {count} bullets, most important first. Each bullet is one specific, self-contained point
+  (a fact, number, decision, step, recommendation or argument) in 1-2 sentences, with a **bold** lead phrase.
+{timestamp_rule}
+- Merge repeated points. Skip intros, outros, ads and small talk. Never quote more than a short phrase.
 
-Source Text:
-{transcript}
+Source text:
+{source_text}
 """
-        return call_ollama(prompt)
-
-    if t_len <= 6000:
-        prompt = f"""You are an expert content analyst producing a highly structured, concise summary digest of a YouTube video transcript.
-If the transcript is in a non-English language, translate and write the digest entirely in clear English.
-
-Video Title: {video_title}
-Channel: {channel_name}
-Category: {content_type}
-Guidance: {guidance}
-
-STRICT OUTPUT & STYLE RULES:
-1. Output ONLY the markdown sections: `## TL;DR` and `## Key Takeaways`. Never reproduce the transcript or long quotes.
-2. Keep the output short and concise. Do not stretch or repeat information.
-3. ABSOLUTELY ZERO META-ATTRIBUTION OR FILLER WORDS. Never write phrases like "The speaker begins by", "The speaker states that", "The video discusses". State every fact directly.
-   - BAD: "The speaker begins by stating that Bajaj Auto experienced a 42% increase in net profit."
-   - GOOD: "Bajaj Auto experienced a 42% increase in net profit in recent financial results."
-4. Every bullet in "Key Takeaways" MUST carry a concrete fact, name, number, metric, tool, or decision.
-
-## TL;DR
-[1-2 sentence high-level, punchy summary of the video]
-
-## Key Takeaways
-- [2–4 rich, direct bullet points with concrete numbers, data, or technical facts]
-
-
-Transcript:
-{transcript}
-"""
-        return call_ollama(prompt)
-
-    elif t_len <= 25000:
-        prompt = f"""You are an expert content analyst producing a highly structured summary digest of a YouTube video transcript.
-If the transcript is in a non-English language, translate and write the digest entirely in clear English.
-
-Video Title: {video_title}
-Channel: {channel_name}
-Category: {content_type}
-Guidance: {guidance}
-
-STRICT OUTPUT & STYLE RULES:
-1. Output ONLY the markdown sections: `## TL;DR` and `## Key Takeaways`. Never reproduce the transcript or long quotes.
-2. ABSOLUTELY ZERO META-ATTRIBUTION OR FILLER WORDS. Never write phrases like "The speaker begins by", "The speaker states that", "The video discusses". State every fact directly.
-   - BAD: "The speaker begins by stating that Bajaj Auto experienced a 42% increase in net profit."
-   - GOOD: "Bajaj Auto experienced a 42% increase in net profit in recent financial results."
-3. Every bullet in "Key Takeaways" MUST carry a concrete fact, name, number, metric, tool, or decision.
-
-## TL;DR
-[1-2 sentence high-level, punchy summary of the video]
-
-## Key Takeaways
-- [3–7 rich, direct bullet points with concrete numbers, data, or technical facts]
-
-
-Transcript:
-{transcript}
-"""
-        return call_ollama(prompt)
-
-    else:
-        dense_takeaways = get_dense_takeaways_for_long_transcript(transcript, video_title)
-        prompt = f"""You are an expert content analyst producing a highly structured summary digest of a YouTube video.
-Below are raw detailed takeaways extracted from different segments of the video transcript.
-Compile these takeaways into the strict output schema below.
-
-Video Title: {video_title}
-Channel: {channel_name}
-Category: {content_type}
-Guidance: {guidance}
-
-STRICT OUTPUT & STYLE RULES:
-1. Output ONLY the markdown sections: `## TL;DR` and `## Key Takeaways`. Never reproduce the transcript or long quotes.
-2. ABSOLUTELY ZERO META-ATTRIBUTION OR FILLER WORDS. Never write phrases like "The speaker begins by", "The speaker states that", "The video discusses". State every fact directly.
-   - BAD: "The speaker begins by stating that Bajaj Auto experienced a 42% increase in net profit."
-   - GOOD: "Bajaj Auto experienced a 42% increase in net profit in recent financial results."
-3. Every bullet in "Key Takeaways" MUST carry a concrete fact, name, number, metric, tool, or decision.
-
-## TL;DR
-[1-2 sentence high-level, punchy summary of the video]
-
-## Key Takeaways
-- [3–7 rich, direct bullet points with concrete numbers, data, or technical facts]
-
-
-Raw Segment Takeaways:
-{dense_takeaways}
-"""
-        return call_ollama(prompt)
+    result = call_ollama(prompt)
+    return link_timestamps(result.strip(), video_id) if result else None
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +422,7 @@ def summarize_video(db: Session, video: Video, transcript: str | None) -> bool:
     short_summary = generate_short_inshorts_summary(source, video.title, video.channel_name)
     if not short_summary:
         return False
-    full_digest = generate_full_digest(source, video.title, video.channel_name)
+    full_digest = generate_full_digest(source, video.title, video.channel_name, video.video_id)
     if not full_digest and video.summary_status == "ready":
         return False  # Keep the existing summary and digest rather than downgrading them.
 

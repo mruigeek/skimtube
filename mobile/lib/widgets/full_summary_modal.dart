@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../models/video.dart';
 import '../providers/app_provider.dart';
 import 'inshorts_card.dart';
@@ -246,12 +247,19 @@ class _FullSummaryModalState extends State<FullSummaryModal> {
       child: Markdown(
         data: _cleanMarkdownContent(markdownContent),
         physics: const BouncingScrollPhysics(),
+        onTapLink: (text, href, title) {
+          final uri = href == null ? null : Uri.tryParse(href);
+          if (uri != null && uri.host.endsWith('youtube.com')) {
+            launchUrl(uri, mode: LaunchMode.externalApplication);
+          }
+        },
         styleSheet: MarkdownStyleSheet(
           h1: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
           h2: const TextStyle(color: Color(0xFF60A5FA), fontSize: 17, fontWeight: FontWeight.bold, height: 1.8),
           h3: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 15, fontWeight: FontWeight.bold),
           p: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 15, height: 1.6),
           listBullet: const TextStyle(color: Color(0xFF60A5FA), fontSize: 16),
+          a: const TextStyle(color: Color(0xFF93C5FD), decoration: TextDecoration.underline),
           blockquote: const TextStyle(color: Color(0xFFCBD5E1), fontStyle: FontStyle.italic),
           blockquoteDecoration: BoxDecoration(
             color: const Color(0xFF1E293B),

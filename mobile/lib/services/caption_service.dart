@@ -27,7 +27,7 @@ class YoutubeCaptionService implements CaptionService {
       final track = _pickTrack(manifest);
       if (track == null) return null;
       final captions = await yt.videos.closedCaptions.get(track);
-      final text = captions.captions.map((c) => c.text.trim()).where((t) => t.isNotEmpty).join(' ');
+      final text = withTimestamps(captions.captions.map((c) => (c.offset, c.text)));
       if (text.isEmpty) return null;
       return text.length > _maxChars ? text.substring(0, _maxChars) : text;
     } catch (e) {
@@ -54,4 +54,26 @@ class YoutubeCaptionService implements CaptionService {
     }
     return tracks.first;
   }
+}
+
+/// Joins caption lines, inserting a [m:ss] marker about every 30 seconds so
+/// summaries can link each takeaway to the moment it is discussed.
+String withTimestamps(Iterable<(Duration, String)> lines, {Duration every = const Duration(seconds: 30)}) {
+  final out = StringBuffer();
+  Duration? lastMarker;
+  for (final (offset, raw) in lines) {
+    final text = raw.trim();
+    if (text.isEmpty) continue;
+    if (lastMarker == null || offset - lastMarker >= every) {
+      lastMarker = offset;
+      out.write('${out.isEmpty ? '' : ' '}[${formatTimestamp(offset)}]');
+    }
+    out.write(' $text');
+  }
+  return out.toString().trim();
+}
+
+String formatTimestamp(Duration d) {
+  final h = d.inHours, m = d.inMinutes % 60, s = (d.inSeconds % 60).toString().padLeft(2, '0');
+  return h > 0 ? '$h:${m.toString().padLeft(2, '0')}:$s' : '$m:$s';
 }
