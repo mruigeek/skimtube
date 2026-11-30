@@ -358,12 +358,11 @@ def add_channel(channel: ChannelCreate, request: Request, db: Session = Depends(
         touch_channels(db, [resolved_id])
         return existing
 
-    if not has_capacity(db):
-        raise HTTPException(status_code=503, detail="This server is at capacity. Please try again later.")
-
     name = fetch_channel_title(resolved_id)
     if not name:
         raise HTTPException(status_code=404, detail="We couldn't find that YouTube channel. Check the handle or URL.")
+    if not make_room(db):
+        raise HTTPException(status_code=503, detail="This server is at capacity. Please try again later.")
 
     new_ch = Channel(channel_id=resolved_id, name=name, last_requested_at=utcnow())
     db.add(new_ch)
@@ -372,38 +371,42 @@ def add_channel(channel: ChannelCreate, request: Request, db: Session = Depends(
     return new_ch
 
 
-def has_capacity(db: Session) -> bool:
-    """True when another channel fits, evicting channels no device has requested recently."""
+def make_room(db: Session, keep: frozenset[str] = frozenset()) -> bool:
+    """Ensure one more channel fits, evicting the least recently requested idle channel if needed."""
     if db.query(Channel).count() < MAX_TOTAL_CHANNELS:
         return True
     cutoff = utcnow() - datetime.timedelta(days=pipeline.CHANNEL_IDLE_DAYS)
-    idle = [
-        cid for (cid,) in db.query(Channel.channel_id).filter(
-            (Channel.last_requested_at == None) | (Channel.last_requested_at < cutoff)  # noqa: E711
-        ).all()
-    ]
-    if idle:
-        db.query(Video).filter(Video.channel_id.in_(idle)).delete(synchronize_session=False)
-        db.query(Channel).filter(Channel.channel_id.in_(idle)).delete(synchronize_session=False)
-        db.commit()
+    query = db.query(Channel).filter(
+        (Channel.last_requested_at == None) | (Channel.last_requested_at < cutoff)  # noqa: E711
+    )
+    if keep:
+        query = query.filter(~Channel.channel_id.in_(keep))
+    victim = query.order_by(Channel.last_requested_at.asc()).first()
+    if not victim:
+        return False
+    db.query(Video).filter(Video.channel_id == victim.channel_id).delete(synchronize_session=False)
+    db.delete(victim)
+    db.commit()
     return db.query(Channel).count() < MAX_TOTAL_CHANNELS
 
 
 MAX_AUTO_REGISTER_PER_SYNC = 10
 
 
-def register_known_ids(db: Session, ids: list[str]) -> list[str]:
+def register_known_ids(db: Session, ids: list[str], ip: Optional[str] = None) -> list[str]:
     """Return the IDs the server knows, re-registering valid IDs a device already follows
-    (e.g. after the database was reset or migrated)."""
+    (e.g. after the database was reset or migrated). Public callers spend channel-add quota."""
     known = {c for (c,) in db.query(Channel.channel_id).filter(Channel.channel_id.in_(ids)).all()}
+    keep = frozenset(ids)
     for cid in [c for c in ids if c not in known][:MAX_AUTO_REGISTER_PER_SYNC]:
-        if not has_capacity(db):
+        if ip is not None and not channel_add_limiter.allow(ip):
             break
         name = fetch_channel_title(cid)
-        if name:
-            db.add(Channel(channel_id=cid, name=name, last_requested_at=utcnow()))
-            db.commit()
-            known.add(cid)
+        if not name or not make_room(db, keep):
+            continue
+        db.add(Channel(channel_id=cid, name=name, last_requested_at=utcnow()))
+        db.commit()
+        known.add(cid)
     return [cid for cid in ids if cid in known]
 
 
@@ -425,8 +428,12 @@ def trigger_sync(
     if pipeline.is_syncing():
         return {"status": "already_syncing", "message": "A sync is already running."}
 
+    if not admin and not sync_global_limiter.would_allow("global"):
+        raise HTTPException(status_code=429, detail="The server is busy. Please try again later.",
+                            headers={"Retry-After": str(sync_global_limiter.window)})
+
     if ids:
-        ids = register_known_ids(db, ids)
+        ids = register_known_ids(db, ids, None if admin else client_ip(request))
         if not ids:
             raise HTTPException(status_code=404, detail="None of these channels are registered. Add them first.")
         touch_channels(db, ids)

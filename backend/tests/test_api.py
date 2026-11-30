@@ -130,17 +130,63 @@ def test_busy_sync_does_not_charge_global_budget(client, monkeypatch):
     assert app_module.sync_global_limiter._hits.get("global") is None
 
 
-def test_full_registry_evicts_idle_channels(client, monkeypatch):
+def _age_channels(db, fresh, idle_days):
+    db.query(Channel).filter(Channel.channel_id.in_(fresh)).update(
+        {Channel.last_requested_at: utcnow()}, synchronize_session=False)
+    for cid, days in idle_days.items():
+        db.query(Channel).filter(Channel.channel_id == cid).update(
+            {Channel.last_requested_at: utcnow() - datetime.timedelta(days=days)})
+    db.commit()
+
+
+def test_full_registry_evicts_one_idle_channel(client, monkeypatch):
     monkeypatch.setattr(app_module, "MAX_TOTAL_CHANNELS", 2)
     monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: "Gamma")
     db = SessionLocal()
-    db.query(Channel).filter(Channel.channel_id == CH_A).update({Channel.last_requested_at: utcnow()})
-    db.query(Channel).filter(Channel.channel_id == CH_B).update(
-        {Channel.last_requested_at: utcnow() - datetime.timedelta(days=30)})
-    db.commit()
+    _age_channels(db, [CH_A], {CH_B: 30})
     gamma = "UC" + "G" * 22
     assert client.post("/api/channels", json={"channel_id": gamma}).status_code == 200
-    remaining = {c.channel_id for c in db.query(Channel).all()}
-    assert remaining == {CH_A, gamma}
+    assert {c.channel_id for c in db.query(Channel).all()} == {CH_A, gamma}
     assert db.query(Video).filter(Video.channel_id == CH_B).count() == 0
+    db.close()
+
+
+def test_failed_add_at_capacity_keeps_existing_channels(client, monkeypatch):
+    monkeypatch.setattr(app_module, "MAX_TOTAL_CHANNELS", 2)
+    monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: None)
+    db = SessionLocal()
+    _age_channels(db, [], {CH_A: 30, CH_B: 30})
+    assert client.post("/api/channels", json={"channel_id": "UC" + "X" * 22}).status_code == 404
+    assert db.query(Channel).count() == 2
+    db.close()
+
+
+def test_sync_never_evicts_its_own_channels(client, monkeypatch):
+    monkeypatch.setattr(app_module, "MAX_TOTAL_CHANNELS", 2)
+    monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: "New")
+    captured = {}
+    monkeypatch.setattr(pipeline, "process_all_channels", lambda db, ids: captured.setdefault("ids", ids))
+    db = SessionLocal()
+    _age_channels(db, [], {CH_A: 30, CH_B: 40})
+    new_id = "UC" + "N" * 22
+    assert client.post("/api/sync", json={"channel_ids": [CH_A, new_id]}).status_code == 200
+    assert {c.channel_id for c in db.query(Channel).all()} == {CH_A, new_id}
+    assert captured["ids"] == [CH_A, new_id]
+    db.close()
+
+
+def test_sync_registration_spends_channel_add_quota(client, monkeypatch):
+    monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: "New")
+    for _ in range(app_module.channel_add_limiter.limit):
+        app_module.channel_add_limiter.allow("testclient")
+    assert client.post("/api/sync", json={"channel_ids": ["UC" + "N" * 22]}).status_code == 404
+
+
+def test_busy_global_budget_rejects_before_registering(client, monkeypatch):
+    monkeypatch.setattr(app_module, "fetch_channel_title", lambda cid: "New")
+    for _ in range(app_module.sync_global_limiter.limit):
+        app_module.sync_global_limiter.allow("global")
+    assert client.post("/api/sync", json={"channel_ids": ["UC" + "N" * 22]}).status_code == 429
+    db = SessionLocal()
+    assert db.query(Channel).count() == 2
     db.close()
